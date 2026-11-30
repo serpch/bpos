@@ -1,136 +1,114 @@
 ; ============================================
 ; BpOS — стабы прерываний (64 бита, long mode)
-; Исключения CPU (0..31) -> isr_handler(vector, error)
-; IRQ0 (таймер, вектор 32)  -> irq0_handler()
-; IRQ1 (клавиатура, вектор 33) -> irq1_handler()
-; IRQ12 (мышь PS/2, вектор 44) -> irq12_handler()
-; Аргументы по SysV ABI: rdi, rsi. Перед call стек выравнивается на 16.
+; Каждый стаб кладёт [err][vector] и прыгает в int_common, который
+; сохраняет 15 регистров и вызывает
+;     u64 int_dispatch(struct frame* f)
+; Возвращённое значение — rsp кадра, с которого продолжать: тот же
+; кадр (обычный возврат) или кадр другой задачи (переключение).
+; Вектора: 0..31 исключения, 32 IRQ0 таймер, 33 IRQ1 клавиатура,
+; 44 IRQ12 мышь, 0x80 системный вызов (доступен из ring 3).
+;
+; Раскладка кадра (от младших адресов): r15..r8, rbp, rdi, rsi, rdx,
+; rcx, rbx, rax, vector, err, rip, cs, rflags, rsp, ss — 176 байт.
+; CPU выравнивает стек на 16 перед прерыванием, 176 кратно 16,
+; поэтому перед call стек выровнен.
 ; ============================================
 
 [BITS 64]
 
-extern isr_handler
-extern irq0_handler
-extern irq1_handler
-extern irq12_handler
+extern int_dispatch
 
 section .text
 
-; caller-saved регистры SysV (callee-saved сохранит сам C-код)
-%macro PUSH_ALL 0
+int_common:
     push rax
+    push rbx
     push rcx
     push rdx
     push rsi
     push rdi
+    push rbp
     push r8
     push r9
     push r10
     push r11
-%endmacro
-
-%macro POP_ALL 0
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rdi, rsp            ; struct frame*
+    cld
+    call int_dispatch
+    mov rsp, rax            ; кадр, к которому возвращаемся
+    pop r15
+    pop r14
+    pop r13
+    pop r12
     pop r11
     pop r10
     pop r9
     pop r8
+    pop rbp
     pop rdi
     pop rsi
     pop rdx
     pop rcx
+    pop rbx
     pop rax
-%endmacro
-
-; вызов C-функции с выравниванием стека на 16 байт
-%macro CALL_ALIGNED 1
-    push rbp
-    mov rbp, rsp
-    and rsp, -16
-    call %1
-    mov rsp, rbp
-    pop rbp
-%endmacro
-
-; --- исключения без кода ошибки: кладём фиктивный 0 и номер вектора ---
-%macro ISR_NOERR 1
-global isr%1
-isr%1:
-    push 0                  ; фиктивный код ошибки
-    push %1                 ; номер вектора
-    jmp isr_common
-%endmacro
-
-; --- исключения с кодом ошибки: CPU уже положил его на стек ---
-%macro ISR_ERR 1
-global isr%1
-isr%1:
-    push %1                 ; номер вектора (код ошибки уже на стеке)
-    jmp isr_common
-%endmacro
-
-; общий вход: на стеке [vector][error][rip][cs][rflags][rsp][ss]
-isr_common:
-    PUSH_ALL                ; 9 регистров = 72 байта
-    mov rdi, [rsp + 72]     ; vector
-    mov rsi, [rsp + 80]     ; error code
-    CALL_ALIGNED isr_handler    ; void isr_handler(u64 vector, u64 error)
-    POP_ALL
-    add rsp, 16             ; убрать vector + error со стека
+    add rsp, 16             ; vector + err
     iretq
 
-; --- IRQ0: таймер PIT ---
-global irq0_stub
-irq0_stub:
-    PUSH_ALL
-    CALL_ALIGNED irq0_handler
-    POP_ALL
-    iretq
+; --- без кода ошибки: фиктивный 0 ---
+%macro STUB_NOERR 2
+global %1
+%1:
+    push 0
+    push %2
+    jmp int_common
+%endmacro
 
-; --- IRQ1: клавиатура ---
-global irq1_stub
-irq1_stub:
-    PUSH_ALL
-    CALL_ALIGNED irq1_handler
-    POP_ALL
-    iretq
+; --- с кодом ошибки: CPU уже положил его ---
+%macro STUB_ERR 2
+global %1
+%1:
+    push %2
+    jmp int_common
+%endmacro
 
-; --- IRQ12: мышь PS/2 ---
-global irq12_stub
-irq12_stub:
-    PUSH_ALL
-    CALL_ALIGNED irq12_handler
-    POP_ALL
-    iretq
+STUB_NOERR irq0_stub, 32        ; таймер PIT
+STUB_NOERR irq1_stub, 33        ; клавиатура
+STUB_NOERR irq12_stub, 44       ; мышь PS/2
+STUB_NOERR syscall_stub, 0x80   ; системный вызов
 
-ISR_NOERR 0     ; #DE  деление на ноль
-ISR_NOERR 1     ; #DB  отладка
-ISR_NOERR 2     ;      NMI
-ISR_NOERR 3     ; #BP  точка останова
-ISR_NOERR 4     ; #OF  переполнение
-ISR_NOERR 5     ; #BR  выход за границы
-ISR_NOERR 6     ; #UD  неверный opcode
-ISR_NOERR 7     ; #NM  нет FPU
-ISR_ERR   8     ; #DF  двойная ошибка (есть код ошибки)
-ISR_NOERR 9
-ISR_ERR   10    ; #TS
-ISR_ERR   11    ; #NP
-ISR_ERR   12    ; #SS
-ISR_ERR   13    ; #GP  общая защита
-ISR_ERR   14    ; #PF  страничная ошибка
-ISR_NOERR 15
-ISR_NOERR 16    ; #MF  ошибка FPU
-ISR_ERR   17    ; #AC
-ISR_NOERR 18    ; #MC
-ISR_NOERR 19    ; #XF  SIMD
-ISR_NOERR 20
-ISR_ERR   21
-ISR_NOERR 22
-ISR_NOERR 23
-ISR_NOERR 24
-ISR_NOERR 25
-ISR_NOERR 26
-ISR_NOERR 27
-ISR_NOERR 28
-ISR_ERR   29
-ISR_ERR   30
-ISR_NOERR 31
+STUB_NOERR isr0, 0      ; #DE  деление на ноль
+STUB_NOERR isr1, 1      ; #DB  отладка
+STUB_NOERR isr2, 2      ;      NMI
+STUB_NOERR isr3, 3      ; #BP  точка останова
+STUB_NOERR isr4, 4      ; #OF  переполнение
+STUB_NOERR isr5, 5      ; #BR  выход за границы
+STUB_NOERR isr6, 6      ; #UD  неверный opcode
+STUB_NOERR isr7, 7      ; #NM  нет FPU
+STUB_ERR   isr8, 8      ; #DF  двойная ошибка
+STUB_NOERR isr9, 9
+STUB_ERR   isr10, 10    ; #TS
+STUB_ERR   isr11, 11    ; #NP
+STUB_ERR   isr12, 12    ; #SS
+STUB_ERR   isr13, 13    ; #GP  общая защита
+STUB_ERR   isr14, 14    ; #PF  страничная ошибка
+STUB_NOERR isr15, 15
+STUB_NOERR isr16, 16    ; #MF  ошибка FPU
+STUB_ERR   isr17, 17    ; #AC
+STUB_NOERR isr18, 18    ; #MC
+STUB_NOERR isr19, 19    ; #XF  SIMD
+STUB_NOERR isr20, 20
+STUB_ERR   isr21, 21
+STUB_NOERR isr22, 22
+STUB_NOERR isr23, 23
+STUB_NOERR isr24, 24
+STUB_NOERR isr25, 25
+STUB_NOERR isr26, 26
+STUB_NOERR isr27, 27
+STUB_NOERR isr28, 28
+STUB_ERR   isr29, 29
+STUB_ERR   isr30, 30
+STUB_NOERR isr31, 31

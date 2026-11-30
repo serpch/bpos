@@ -1,7 +1,8 @@
 # BpOS
 
-Минимальная учебная операционная система для x86_64 (long mode) с графической
-оболочкой (окна, мышь, терминал).
+Минимальная учебная операционная система для x86_64 (long mode): вытесняющая
+многозадачность, процессы в ring 3 со своими адресными пространствами, программы
+на C, загружаемые с диска, и графическая оболочка (окна, мышь, терминал).
 
 ![Графическая оболочка BpOS](docs/screen-gui.png)
 
@@ -17,11 +18,17 @@ os/
 ├── kernel/
 │   ├── kernel_entry.asm   # трамплин 32->64: обнуляет .bss, проверяет CPUID, строит таблицы
 │   │                      # страниц (identity 4 ГБ, 2 МБ), PAE+LME+PG, GDT64 -> kmain()
-│   ├── interrupts.asm     # 64-битные стабы прерываний (iretq): исключения CPU 0..31,
-│   │                      # IRQ0, IRQ1, IRQ12
-│   ├── kernel.c           # kmain(): инициализация, главный цикл событий
+│   ├── interrupts.asm     # стабы прерываний -> общий int_common (кадр 15 регистров)
+│   │                      # -> int_dispatch; исключения 0..31, IRQ0/1/12, int 0x80
+│   ├── kernel.c           # kmain(): инициализация, главный цикл задачи 0 (шелл + GUI)
 │   ├── event.c / event.h  # очередь событий (клавиатура, мышь) из IRQ в главный цикл
-│   ├── idt.c              # IDT (256 векторов), ремаппинг PIC, обработчик исключений
+│   ├── idt.c              # IDT, ремаппинг PIC, int_dispatch, исключения (ring 3 -> kill)
+│   ├── frame.h            # struct frame — кадр прерывания (он же сохранённая задача)
+│   ├── gdt.c / gdt.h      # GDT с сегментами ring 3 и TSS (rsp0 — стек ядра задачи)
+│   ├── task.c / task.h    # задачи, round-robin планировщик по IRQ0, sleep/exit/kill/ps
+│   ├── vmm.c / vmm.h      # адресные пространства: свой PML4/PDPT, 1..2 ГБ — ring 3
+│   ├── syscall.c          # системные вызовы int 0x80: exit/write/yield/sleep/getpid/uptime
+│   ├── elf.c              # загрузчик ELF64 из BFS -> новый процесс (run)
 │   ├── pit.c / pit.h      # таймер PIT (IRQ0, 100 Гц): счётчик тиков, pit_sleep_ms
 │   ├── keyboard.c         # IRQ1: скан-коды set 1 -> ASCII, Shift, событие EV_KEY
 │   ├── mouse.c            # IRQ12: мышь PS/2 (AUX 8042), пакеты 3 байта -> EV_MOUSE
@@ -31,7 +38,7 @@ os/
 │   ├── gui.c / gui.h      # графическая оболочка: рабочий стол, панель, иконки,
 │   │                      # окна «Терминал» и «Файлы», перетаскивание, z-порядок
 │   ├── shell.c / shell.h  # шелл: help/clear/echo/version/mem/memtest/ls/df/cat/touch/write/rm/
-│   │                      # uptime/sleep/gui/exit/reboot/halt
+│   │                      # uptime/sleep/run/ps/kill/gui/exit/reboot/halt
 │   ├── mem.c / mem.h      # менеджер памяти: bitmap-аллокатор страниц (1..16 МБ), kmalloc/kfree
 │   ├── ata.c / ata.h      # драйвер ATA (PIO-режим, LBA28, чтение и запись секторов + flush cache)
 │   ├── fs.c / fs.h        # файловая система BFS (read-write): суперблок + директория на LBA 128,
@@ -42,7 +49,9 @@ os/
 │   ├── util.h             # str_eq / str_starts (libc нет)
 │   ├── types.h            # u8/u16/u32/u64, uptr
 │   └── link.ld            # скрипт линковки (elf64): плоский образ по адресу 0x7E00
-├── fsroot/                # файлы, попадающие в FS (README.TXT, HELLO.TXT)
+├── user/                  # программы ring 3: crt0.asm, libbp (обёртки int 0x80), link.ld,
+│                          # hello.c, counter.c, spin.c, crash.c -> build/user/*.ELF
+├── fsroot/                # файлы, попадающие в FS (README.TXT, HELLO.TXT) + собранные *.ELF
 ├── tools/                 # mkfs.py, elfinfo.py, ppm2png.py; nasm/ и zig/ — локально, в .gitignore
 ├── docs/                  # скриншоты
 └── build/                 # результат сборки (в .gitignore)
@@ -62,12 +71,14 @@ tools/nasm/nasm.exe -f elf64 kernel/kernel_entry.asm -o build/kernel_entry.o
 tools/nasm/nasm.exe -f elf64 kernel/interrupts.asm -o build/interrupts.o
 tools/zig/zig.exe cc -target x86_64-freestanding-none -mno-red-zone -mcmodel=small \
     -fno-pic -mno-sse -mno-sse2 -mno-mmx \
-    -ffreestanding -O2 -c kernel/{vga,idt,pit,event,pci,gfx,mouse,gui,keyboard,mem,ata,fs,shell,kernel}.c ...
+    -ffreestanding -O2 -c kernel/*.c ...
 tools/zig/zig.exe cc ... -nostdlib -T kernel/link.ld \
     -Wl,--no-gc-sections -Wl,-e,kstart build/*.o -o build/kernel.elf
 tools/zig/zig.exe objcopy -O binary build/kernel.elf build/kernel.bin
 truncate -s 65024 build/kernel.bin    # 127 секторов (LBA 1..127), больше загрузчик не читает
-wsl -e python3 tools/mkfs.py fsroot build/fs.bin
+# программы: user/*.c + crt0 + libbp -> build/user/NAME.ELF (линковка user/link.ld)
+# build/fsroot = fsroot/ + build/user/*.ELF
+wsl -e python3 tools/mkfs.py build/fsroot build/fs.bin
 cat build/boot.bin build/kernel.bin > build/bpos.img
 truncate -s 65536 build/bpos.img      # pad до LBA 128
 cat build/fs.bin >> build/bpos.img
@@ -107,6 +118,52 @@ QEMU:
 Консоль хранится в теневом буфере `vga.c`, поэтому шелл и ФС не знают, в каком
 режиме экран. Работает в QEMU, Bochs и VirtualBox; на реальном железе нет.
 
+## Процессы и программы
+
+```
+> run COUNTER.ELF        # запустить программу с диска в фоне
+started pid 1 (COUNTER.ELF)
+[counter pid 1] tick 1 at 5s
+> run SPIN.ELF           # бесконечный цикл: таймер его вытесняет
+> ps
+PID  STATE   CPU(s)  NAME
+0    run     0.0     kernel
+1    sleep   0.0     COUNTER.ELF
+2    ready   2.0     SPIN.ELF
+> kill 2
+[pid 2 SPIN.ELF exited, code -9]
+> run CRASH.ELF          # пишет в память ядра -> #PF, убит только он
+[pid 3 CRASH.ELF killed: #PF page fault at rip 0x...40000193, addr 0x...100000]
+```
+
+Как устроено:
+
+- **pid 0 — само ядро**: цикл `kmain()` с шеллом и GUI. Остальные задачи — процессы
+  в ring 3, у каждого свой стек ядра (TSS.rsp0) и свои таблицы страниц.
+- **Переключение** — это возврат из `int_dispatch` кадра прерывания другой задачи;
+  `int_common` делает `iretq` уже в неё. Новая задача стартует из заранее построенного кадра.
+- **Вытеснение** по IRQ0 (100 Гц), round-robin. Ядро не вытесняется: переключение только
+  из ring 3 или когда задача 0 стоит в `hlt`; поэтому шелл, VGA, ФС и GUI без блокировок.
+- **Память процесса**: свой PML4/PDPT; 0..1 и 3..4 ГБ — ядро (без бита U, из ring 3
+  недоступно), 1..2 ГБ — программа (с 0x40000000) и стек 16 КБ под 0x7FFFF000.
+- **Исключение в ring 3** убивает процесс, в ring 0 — красный экран, как раньше.
+- После выхода процесса задача 0 освобождает его страницы и стек (`mem` это показывает).
+
+Системные вызовы (`int 0x80`, номер в `rax`, аргументы `rdi`/`rsi`/`rdx`, результат в `rax`):
+
+| № | вызов | |
+|---|---|---|
+| 0 | `exit(code)` | завершить процесс |
+| 1 | `write(buf, len)` | вывести в консоль (до 4096 байт, буфер проверяется) |
+| 2 | `yield()` | уступить CPU |
+| 3 | `sleep(ms)` | спать, не занимая CPU |
+| 4 | `getpid()` | номер процесса |
+| 5 | `uptime()` | тики PIT (100 в секунду) |
+
+Своя программа: положите `user/имя.c` с `int main(void)` (функции из `user/libbp.h`:
+`print`, `print_num`, `sleep_ms`, `getpid`, `uptime_ticks`, `yield`, `exit`), запустите
+`bash build.sh` — в BFS появится `ИМЯ.ELF`, в BpOS: `run ИМЯ.ELF`.
+
 ## Дорожная карта
 
 - [x] Boot sector: вывод строки через BIOS
@@ -124,6 +181,8 @@ QEMU:
 - [x] Таймер PIT (IRQ0, 100 Гц), команды uptime и sleep
 - [x] Длинный режим (x86_64): трамплин в ядре, paging, 64-битные IDT/стабы
 - [x] Графическая оболочка: BGA 800x600, мышь PS/2, окна, терминал, файлы
+- [x] Многозадачность: вытесняющий планировщик, ring 3, свои таблицы страниц,
+      int 0x80, ELF с диска, run/ps/kill
 
 ## Режимы CPU при загрузке
 

@@ -11,6 +11,9 @@
 #include "pit.h"
 #include "event.h"
 #include "gui.h"
+#include "gdt.h"
+#include "vmm.h"
+#include "task.h"
 
 void idt_init(void);
 void keyboard_init(void);
@@ -28,10 +31,14 @@ void kmain(void) {
     vga_clear(vga_attr(VGA_LIGHT_GRAY, VGA_BLACK));
 
     vga_print("========================================\n", vga_attr(VGA_DARK_GRAY, VGA_BLACK));
-    vga_print(" BpOS v1.2 - LBA boot + BFS free-space reuse\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
+    vga_print(" BpOS v2.0 - processes, ring 3, programs\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
     vga_print("========================================\n\n", vga_attr(VGA_DARK_GRAY, VGA_BLACK));
 
-    step("Setting up IDT (256 vectors)... ");
+    step("GDT with ring 3 segments + TSS... ");
+    gdt_init();
+    ok();
+
+    step("Setting up IDT (256 vectors, int 0x80)... ");
     idt_init();
     ok();
 
@@ -51,6 +58,11 @@ void kmain(void) {
     mem_init();
     ok();
 
+    step("Tasks: pid 0 = kernel, scheduler on IRQ0... ");
+    vmm_init();
+    task_init();
+    ok();
+
     step("Mounting BFS (LBA 128)... ");
     if (fs_init() == 0)
         ok();
@@ -65,7 +77,7 @@ void kmain(void) {
               vga_attr(VGA_LIGHT_GRAY, VGA_BLACK));
     shell_init();
 
-    // главный цикл: драйверы кладут события в очередь из IRQ,
+    // главный цикл задачи 0: драйверы кладут события в очередь из IRQ,
     // здесь они разбираются уже вне контекста прерывания
     for (;;) {
         struct event e;
@@ -75,7 +87,9 @@ void kmain(void) {
             else if (e.type == EV_KEY)
                 shell_on_char(e.key);
         }
+        task_reap();                    // освободить завершившиеся процессы
+        shell_poll();                   // вернуть приглашение после вывода процессов
         gui_tick();                     // перерисовка рабочего стола при изменениях
-        __asm__ volatile("hlt");
+        task_idle();                    // отдать CPU процессам или hlt
     }
 }

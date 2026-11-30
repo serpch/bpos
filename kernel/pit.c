@@ -6,6 +6,7 @@
 #include "types.h"
 #include "io.h"
 #include "pit.h"
+#include "task.h"
 
 #define PIT_DATA_CH0 0x40
 #define PIT_COMMAND  0x43
@@ -32,18 +33,17 @@ u32 pit_ticks(void) {
 }
 
 // Ждать ms миллисекунд (с точностью до тика, 10 мс при 100 Гц).
-// Шелл вызывает её из главного цикла (IF=1). Если позвать с
-// запрещёнными прерываниями, на время ожидания делаем sti, иначе
-// тики не придут; исходное состояние IF восстанавливается.
+// Вызывает задача 0 (шелл). Ждём через cpu_idle(): это hlt, во время
+// которого планировщик может отдать CPU процессам. Если позвать с
+// запрещёнными прерываниями, исходное состояние IF восстанавливается.
 // Нажатия клавиш во время ожидания копятся в очереди событий.
 void pit_sleep_ms(u32 ms) {
     u32 wait = (ms * PIT_FREQ + 999) / 1000;
     u32 start = ticks;
     u64 flags;
     __asm__ volatile("pushfq; popq %0" : "=r"(flags));
-    __asm__ volatile("sti");
     while (ticks - start < wait)
-        __asm__ volatile("hlt");
+        cpu_idle();
     if (!(flags & 0x200))
         __asm__ volatile("cli");
 }

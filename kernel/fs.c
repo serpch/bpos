@@ -153,6 +153,25 @@ const char* fs_get(int i, u32* size) {
     return dir[i].name;
 }
 
+// прочитать файл целиком в kmalloc-буфер (освобождает вызывающий); 0 — ошибка
+void* fs_read(const char* name, u32* size) {
+    struct fs_entry* e = fs_find(name);
+    if (!e || e->size == 0)
+        return (void*)0;
+    u32 sectors = sectors_of(e);
+    if (sectors > FS_MAX_FILE_SECTORS)
+        return (void*)0;
+    char* buf = (char*)kmalloc(sectors * 512);
+    if (!buf)
+        return (void*)0;
+    if (ata_read_sectors(e->lba, (u8)sectors, buf) != 0) {
+        kfree(buf);
+        return (void*)0;
+    }
+    *size = e->size;
+    return buf;
+}
+
 void fs_cat(const char* name) {
     u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
     struct fs_entry* e = fs_find(name);

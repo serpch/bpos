@@ -1,23 +1,31 @@
 // ============================================
 // BpOS — IDT (таблица прерываний), ремаппинг PIC,
-// обработчик исключений CPU
+// диспетчер прерываний int_dispatch
 // ============================================
 
 #include "types.h"
 #include "io.h"
 #include "vga.h"
+#include "frame.h"
+#include "task.h"
+#include "gdt.h"
+#include "gui.h"
+#include "gfx.h"
 
 #define IDT_ENTRIES 256
-#define CODE_SEG    0x08
 #define IRQ0_VECTOR 32          // IRQ0 (таймер) после ремапа -> вектор 32
 #define IRQ1_VECTOR 33          // IRQ1 после ремапа -> вектор 33
 #define IRQ12_VECTOR 44         // IRQ12 (мышь PS/2) на slave PIC -> вектор 44
+#define SYSCALL_VECTOR 0x80
+
+#define GATE_KERNEL 0x8E        // 64-битный interrupt gate, DPL0
+#define GATE_USER   0xEE        // то же, но вызывается из ring 3 (int 0x80)
 
 // запись IDT в long mode — 16 байт, 64-битный адрес обработчика
 struct idt_entry {
     u16 offset_low;
     u16 selector;
-    u8  ist;            // Interrupt Stack Table: 0 = текущий стек
+    u8  ist;            // Interrupt Stack Table: 0 = обычный стек
     u8  type_attr;
     u16 offset_mid;
     u32 offset_high;
@@ -35,6 +43,7 @@ static struct idt_entry idt[IDT_ENTRIES];
 extern void irq0_stub(void);
 extern void irq1_stub(void);
 extern void irq12_stub(void);
+extern void syscall_stub(void);
 extern void isr0(void);  extern void isr1(void);  extern void isr2(void);
 extern void isr3(void);  extern void isr4(void);  extern void isr5(void);
 extern void isr6(void);  extern void isr7(void);  extern void isr8(void);
@@ -47,9 +56,15 @@ extern void isr24(void); extern void isr25(void); extern void isr26(void);
 extern void isr27(void); extern void isr28(void); extern void isr29(void);
 extern void isr30(void); extern void isr31(void);
 
-static void idt_set_gate(int n, u64 handler, u16 selector, u8 type_attr) {
+// обработчики устройств и системных вызовов
+void irq0_handler(void);
+void irq1_handler(void);
+void irq12_handler(void);
+u64  syscall_dispatch(struct frame* f);
+
+static void idt_set_gate(int n, u64 handler, u8 type_attr) {
     idt[n].offset_low  = (u16)(handler & 0xFFFF);
-    idt[n].selector    = selector;
+    idt[n].selector    = SEL_KCODE;
     idt[n].ist         = 0;
     idt[n].type_attr   = type_attr;
     idt[n].offset_mid  = (u16)((handler >> 16) & 0xFFFF);
@@ -71,7 +86,6 @@ static void pic_remap(void) {
 }
 
 void idt_init(void) {
-    // исключения CPU: векторы 0..31
     static const u64 exceptions[32] = {
         (u64)isr0,  (u64)isr1,  (u64)isr2,  (u64)isr3,
         (u64)isr4,  (u64)isr5,  (u64)isr6,  (u64)isr7,
@@ -83,14 +97,12 @@ void idt_init(void) {
         (u64)isr28, (u64)isr29, (u64)isr30, (u64)isr31,
     };
     for (int i = 0; i < 32; i++)
-        idt_set_gate(i, exceptions[i], CODE_SEG, 0x8E);   // 64-bit interrupt gate, DPL=0
+        idt_set_gate(i, exceptions[i], GATE_KERNEL);
 
-    // IRQ1 — клавиатура
-    idt_set_gate(IRQ1_VECTOR, (u64)irq1_stub, CODE_SEG, 0x8E);
-    // IRQ12 — мышь PS/2
-    idt_set_gate(IRQ12_VECTOR, (u64)irq12_stub, CODE_SEG, 0x8E);
-    // IRQ0 — таймер PIT
-    idt_set_gate(IRQ0_VECTOR, (u64)irq0_stub, CODE_SEG, 0x8E);
+    idt_set_gate(IRQ0_VECTOR, (u64)irq0_stub, GATE_KERNEL);
+    idt_set_gate(IRQ1_VECTOR, (u64)irq1_stub, GATE_KERNEL);
+    idt_set_gate(IRQ12_VECTOR, (u64)irq12_stub, GATE_KERNEL);
+    idt_set_gate(SYSCALL_VECTOR, (u64)syscall_stub, GATE_USER);
 
     pic_remap();
 
@@ -101,15 +113,61 @@ void idt_init(void) {
     __asm__ volatile("lidt %0" :: "m"(idtp));
 }
 
-// вызывается из стаба в interrupts.asm
-void isr_handler(u64 vector, u64 error) {
+static const char* const exc_names[32] = {
+    "#DE divide error", "#DB debug", "NMI", "#BP breakpoint",
+    "#OF overflow", "#BR bound range", "#UD invalid opcode", "#NM no FPU",
+    "#DF double fault", "coprocessor overrun", "#TS invalid TSS", "#NP segment not present",
+    "#SS stack fault", "#GP general protection", "#PF page fault", "exception 15",
+    "#MF x87 FPU error", "#AC alignment check", "#MC machine check", "#XF SIMD error",
+    "#VE virtualization", "#CP control protection", "exception 22", "exception 23",
+    "exception 24", "exception 25", "exception 26", "exception 27",
+    "exception 28", "exception 29", "#SX security", "exception 31",
+};
+
+// исключение в ядре — фатально: красный экран и остановка
+static void kernel_panic(struct frame* f) {
+    if (gui_active()) {                 // в графике текст не виден — вернуть текстовый режим
+        gfx_leave();
+        vga_set_gui(0);
+    }
     u8 red = vga_attr(VGA_WHITE, VGA_RED);
     vga_print("\n!!! CPU EXCEPTION #", red);
-    vga_print_hex((u32)vector, red);
+    vga_print_hex((u32)f->vector, red);
+    vga_print(" ", red);
+    vga_print(exc_names[f->vector & 31], red);
     vga_print(", error ", red);
-    vga_print_hex((u32)error, red);
+    vga_print_hex((u32)f->err, red);
+    vga_print(", rip ", red);
+    vga_print_hex((u32)f->rip, red);
     vga_print(" - SYSTEM HALTED\n", red);
     __asm__ volatile("cli");
     for (;;)
         __asm__ volatile("hlt");
+}
+
+// вызывается из int_common (interrupts.asm); возвращает кадр для iretq
+u64 int_dispatch(struct frame* f) {
+    u64 v = f->vector;
+    if (v < 32) {
+        if (!FRAME_FROM_USER(f))
+            kernel_panic(f);
+        u64 addr = 0;
+        if (v == 14)
+            __asm__ volatile("mov %%cr2, %0" : "=r"(addr));
+        return task_fault(f, exc_names[v], addr);   // программа умирает, ОС живёт
+    }
+    switch (v) {
+    case IRQ0_VECTOR:
+        irq0_handler();                 // тик + EOI
+        return sched_tick(f);
+    case IRQ1_VECTOR:
+        irq1_handler();
+        break;
+    case IRQ12_VECTOR:
+        irq12_handler();
+        break;
+    case SYSCALL_VECTOR:
+        return syscall_dispatch(f);
+    }
+    return (u64)(uptr)f;
 }

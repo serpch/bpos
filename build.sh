@@ -31,14 +31,15 @@ mkdir -p build
 # --- ядро: точка входа (asm) + стабы прерываний (asm) + C-код ---
 "$NASM" -f elf64 kernel/kernel_entry.asm -o build/kernel_entry.o
 "$NASM" -f elf64 kernel/interrupts.asm -o build/interrupts.o
-for src in kernel/vga.c kernel/idt.c kernel/pit.c kernel/event.c kernel/pci.c kernel/gfx.c kernel/mouse.c kernel/gui.c kernel/keyboard.c kernel/mem.c kernel/ata.c kernel/fs.c kernel/shell.c kernel/kernel.c; do
-    obj="build/$(basename "$src" .c).o"
-    "$ZIG" cc $ZIGFLAGS -c "$src" -o "$obj"
+KERNEL_SRC="vga idt gdt task vmm syscall elf pit event pci gfx mouse gui keyboard mem ata fs shell kernel"
+KERNEL_OBJ=""
+for name in $KERNEL_SRC; do
+    "$ZIG" cc $ZIGFLAGS -c "kernel/$name.c" -o "build/$name.o"
+    KERNEL_OBJ="$KERNEL_OBJ build/$name.o"
 done
 "$ZIG" cc $ZIGFLAGS -nostdlib -T kernel/link.ld \
     -Wl,--no-gc-sections -Wl,-e,kstart \
-    build/kernel_entry.o build/interrupts.o \
-    build/vga.o build/idt.o build/pit.o build/event.o build/pci.o build/gfx.o build/mouse.o build/gui.o build/keyboard.o build/mem.o build/ata.o build/fs.o build/shell.o build/kernel.o \
+    build/kernel_entry.o build/interrupts.o $KERNEL_OBJ \
     -o build/kernel.elf
 "$ZIG" objcopy -O binary build/kernel.elf build/kernel.bin
 
@@ -52,9 +53,33 @@ if [ "$KSIZE" -gt "$KERNEL_MAX" ]; then
 fi
 truncate -s $KERNEL_MAX build/kernel.bin
 
-# --- файловая система BFS (нужен python3 из WSL) ---
+# --- программы пользователя: user/*.c (кроме libbp.c) -> build/user/NAME.ELF ---
+USERFLAGS="-target x86_64-freestanding-none -ffreestanding -fno-stack-protector -fno-builtin -fno-pic -mno-sse -mno-sse2 -mno-mmx -O2"
+mkdir -p build/user
+"$NASM" -f elf64 user/crt0.asm -o build/user/crt0.o
+"$ZIG" cc $USERFLAGS -c user/libbp.c -o build/user/libbp.o
+for src in user/*.c; do
+    name=$(basename "$src" .c)
+    [ "$name" = "libbp" ] && continue
+    upper=$(echo "$name" | tr 'a-z' 'A-Z')
+    "$ZIG" cc $USERFLAGS -c "$src" -o "build/user/$name.o"
+    "$ZIG" cc $USERFLAGS -nostdlib -static -T user/link.ld -Wl,-e,_start -s \
+        build/user/crt0.o build/user/libbp.o "build/user/$name.o" -o "build/user/$upper.ELF"
+    usize=$(stat -c%s "build/user/$upper.ELF")
+    if [ "$usize" -gt $((255 * 512)) ]; then
+        echo "program too big for BFS: $upper.ELF ($usize bytes)" >&2
+        exit 1
+    fi
+    echo "program: $upper.ELF ($usize bytes)"
+done
+
+# --- файловая система BFS: fsroot/ + программы (нужен python3 из WSL) ---
+rm -rf build/fsroot
+mkdir -p build/fsroot
+cp fsroot/* build/fsroot/
+cp build/user/*.ELF build/fsroot/
 export MSYS2_ARG_CONV_EXCL='*'
-wsl -e python3 tools/mkfs.py fsroot build/fs.bin
+wsl -e python3 tools/mkfs.py build/fsroot build/fs.bin
 
 # --- образ: boot (LBA0) + kernel (LBA1..127) + FS с LBA128 ---
 cat build/boot.bin build/kernel.bin > build/bpos.img

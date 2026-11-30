@@ -1,0 +1,294 @@
+// ============================================
+// BpOS — задачи и планировщик (round-robin с вытеснением по таймеру)
+//
+// pid 0 — само ядро: цикл kmain() с шеллом и GUI, стек 0x90000,
+// таблицы страниц ядра. Остальные задачи — процессы ring 3, у каждого
+// свой стек ядра (сюда CPU кладёт кадр при входе из ring 3, адрес
+// берётся из TSS.rsp0) и своё адресное пространство (CR3).
+//
+// Переключение: каждая задача «заморожена» в виде кадра прерывания
+// на своём стеке ядра; schedule() запоминает rsp кадра текущей задачи
+// и возвращает rsp кадра следующей — int_common делает iretq уже в неё.
+//
+// Ядро не вытесняется: по таймеру переключаемся, только если прерван
+// ring 3 или задача 0 стоит в cpu_idle(). Обработчики прерываний и
+// системных вызовов идут с IF=0, поэтому шелл, VGA, ФС и GUI работают
+// без блокировок.
+// ============================================
+
+#include "task.h"
+#include "gdt.h"
+#include "vmm.h"
+#include "mem.h"
+#include "vga.h"
+#include "pit.h"
+#include "shell.h"
+
+#define KSTACK_SIZE (16 * 1024)
+
+struct task {
+    int  pid;
+    int  state;
+    char name[16];
+    u64  rsp;               // сохранённый кадр (struct frame*)
+    u64  cr3;
+    u8*  kstack;            // kmalloc, KSTACK_SIZE
+    u32  wake_tick;
+    u32  ticks;             // процессорное время в тиках PIT
+    int  exit_code;
+    int  reported;          // сообщение о гибели уже напечатано
+};
+
+static struct task tasks[MAX_TASKS];
+static int cur = 0;
+static int next_pid = 1;
+static volatile int task0_idle = 0;
+
+static const u8 MSG = 0x0B;             // светло-голубой на чёрном
+static const u8 ERR = 0x0C;             // светло-красный на чёрном
+
+void task_init(void) {
+    for (int i = 0; i < MAX_TASKS; i++)
+        tasks[i].state = T_FREE;
+    struct task* t = &tasks[0];
+    t->pid = 0;
+    t->state = T_RUNNING;
+    const char* n = "kernel";
+    for (int i = 0; n[i]; i++)
+        t->name[i] = n[i];
+    t->cr3 = vmm_kernel_cr3();
+    cur = 0;
+}
+
+int task_current_pid(void) {
+    return tasks[cur].pid;
+}
+
+int task_spawn_user(const char* name, u64 cr3, u64 entry, u64 user_rsp) {
+    int slot = -1;
+    for (int i = 1; i < MAX_TASKS; i++)
+        if (tasks[i].state == T_FREE) {
+            slot = i;
+            break;
+        }
+    if (slot < 0)
+        return -1;
+    u8* kstack = (u8*)kmalloc(KSTACK_SIZE);
+    if (!kstack)
+        return -1;
+
+    struct task* t = &tasks[slot];
+    t->pid = next_pid++;
+    int i = 0;
+    for (; name[i] && i < 15; i++)
+        t->name[i] = name[i];
+    t->name[i] = 0;
+    t->cr3 = cr3;
+    t->kstack = kstack;
+    t->ticks = 0;
+    t->exit_code = 0;
+    t->reported = 0;
+
+    // начальный кадр: iretq из него прыгнет в entry в ring 3
+    u64 top = ((u64)(uptr)kstack + KSTACK_SIZE) & ~0xFull;
+    struct frame* f = (struct frame*)(uptr)(top - sizeof(struct frame));
+    u64* raw = (u64*)f;
+    for (u32 k = 0; k < sizeof(struct frame) / 8; k++)
+        raw[k] = 0;
+    f->rip = entry;
+    f->cs = SEL_UCODE;
+    f->rflags = 0x202;                  // IF=1
+    f->rsp = user_rsp;
+    f->ss = SEL_UDATA;
+    t->rsp = (u64)(uptr)f;
+    t->state = T_READY;
+    return t->pid;
+}
+
+// --- выбор следующей задачи и переключение ---
+static u64 schedule(struct frame* f) {
+    struct task* c = &tasks[cur];
+    c->rsp = (u64)(uptr)f;
+    if (c->state == T_RUNNING)
+        c->state = T_READY;
+
+    u32 now = pit_ticks();
+    for (int i = 0; i < MAX_TASKS; i++)
+        if (tasks[i].state == T_SLEEPING && (int)(now - tasks[i].wake_tick) >= 0)
+            tasks[i].state = T_READY;
+
+    int next = -1;
+    for (int i = 1; i <= MAX_TASKS; i++) {
+        int j = (cur + i) % MAX_TASKS;
+        if (tasks[j].state == T_READY) {
+            next = j;
+            break;
+        }
+    }
+    if (next < 0)
+        next = 0;                       // задача 0 есть всегда
+
+    struct task* n = &tasks[next];
+    n->state = T_RUNNING;
+    if (next != cur) {
+        u64 cr3;
+        __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+        if (cr3 != n->cr3)
+            __asm__ volatile("mov %0, %%cr3" :: "r"(n->cr3) : "memory");
+        if (n->kstack)
+            gdt_set_kernel_stack(((u64)(uptr)n->kstack + KSTACK_SIZE) & ~0xFull);
+        cur = next;
+    }
+    return n->rsp;
+}
+
+u64 sched_tick(struct frame* f) {
+    if (!(cur == 0 && task0_idle))
+        tasks[cur].ticks++;             // простой ядра в hlt не считаем
+    if (FRAME_FROM_USER(f) || (cur == 0 && task0_idle))
+        return schedule(f);
+    return (u64)(uptr)f;                // ядро не вытесняем
+}
+
+u64 task_yield(struct frame* f) {
+    return schedule(f);
+}
+
+u64 task_sleep(struct frame* f, u32 ms) {
+    if (cur == 0)
+        return (u64)(uptr)f;            // ядро так не спит (есть pit_sleep_ms)
+    tasks[cur].wake_tick = pit_ticks() + (ms * PIT_FREQ + 999) / 1000;
+    tasks[cur].state = T_SLEEPING;
+    return schedule(f);
+}
+
+u64 task_exit(struct frame* f, int code) {
+    if (cur == 0)
+        return (u64)(uptr)f;
+    tasks[cur].exit_code = code;
+    tasks[cur].state = T_ZOMBIE;        // стек и память освободит task_reap()
+    return schedule(f);
+}
+
+static const char* hex_digits = "0123456789ABCDEF";
+
+static void print_hex64(u64 v, u8 attr) {
+    vga_print("0x", attr);
+    for (int i = 15; i >= 0; i--)
+        vga_put_char(hex_digits[(v >> (i * 4)) & 0xF], attr);
+}
+
+u64 task_fault(struct frame* f, const char* what, u64 addr) {
+    struct task* t = &tasks[cur];
+    console_newline_if_needed();
+    vga_print("[pid ", ERR);
+    vga_print_dec((u32)t->pid, ERR);
+    vga_print(" ", ERR);
+    vga_print(t->name, ERR);
+    vga_print(" killed: ", ERR);
+    vga_print(what, ERR);
+    vga_print(" at rip ", ERR);
+    print_hex64(f->rip, ERR);
+    if (addr) {
+        vga_print(", addr ", ERR);
+        print_hex64(addr, ERR);
+    }
+    vga_print("]\n", ERR);
+    shell_output_interrupted();
+    t->exit_code = -1;
+    t->reported = 1;
+    t->state = T_ZOMBIE;
+    return schedule(f);
+}
+
+// --- задача 0 ---
+
+void cpu_idle(void) {
+    task0_idle = 1;
+    __asm__ volatile("sti; hlt");
+    task0_idle = 0;
+}
+
+void task_idle(void) {
+    for (int i = 1; i < MAX_TASKS; i++)
+        if (tasks[i].state == T_READY) {
+            // уступить процессам: int 0x80 (yield) работает и из ring 0
+            __asm__ volatile("int $0x80" :: "a"(2ull) : "memory");
+            return;
+        }
+    cpu_idle();
+}
+
+void task_reap(void) {
+    for (int i = 1; i < MAX_TASKS; i++) {
+        struct task* t = &tasks[i];
+        if (t->state != T_ZOMBIE)
+            continue;
+        if (!t->reported) {
+            console_newline_if_needed();
+            vga_print("[pid ", MSG);
+            vga_print_dec((u32)t->pid, MSG);
+            vga_print(" ", MSG);
+            vga_print(t->name, MSG);
+            vga_print(" exited, code ", MSG);
+            if (t->exit_code < 0) {
+                vga_put_char('-', MSG);
+                vga_print_dec((u32)-t->exit_code, MSG);
+            } else {
+                vga_print_dec((u32)t->exit_code, MSG);
+            }
+            vga_print("]\n", MSG);
+            shell_output_interrupted();
+        }
+        vmm_destroy(t->cr3);
+        kfree(t->kstack);
+        t->kstack = 0;
+        t->cr3 = 0;
+        t->state = T_FREE;
+    }
+}
+
+int task_kill(int pid) {
+    if (pid == 0)
+        return -2;
+    for (int i = 1; i < MAX_TASKS; i++) {
+        struct task* t = &tasks[i];
+        if (t->state != T_FREE && t->state != T_ZOMBIE && t->pid == pid) {
+            // убивает задача 0, значит цель сейчас не выполняется
+            t->exit_code = -9;
+            t->reported = 0;
+            t->state = T_ZOMBIE;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+void task_ps(void) {
+    static const char* const names[] = { "free", "ready", "run", "sleep", "zombie" };
+    u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
+    u8 head = vga_attr(VGA_YELLOW, VGA_BLACK);
+    vga_print("PID  STATE   CPU(s)  NAME\n", head);
+    for (int i = 0; i < MAX_TASKS; i++) {
+        struct task* t = &tasks[i];
+        if (t->state == T_FREE)
+            continue;
+        u32 pid = (u32)t->pid;
+        vga_print_dec(pid, attr);
+        vga_print(pid < 10 ? "    " : "   ", attr);
+        const char* s = names[t->state];
+        vga_print(s, attr);
+        int len = 0;
+        while (s[len])
+            len++;
+        for (int k = len; k < 8; k++)
+            vga_put_char(' ', attr);
+        u32 secs10 = t->ticks / (PIT_FREQ / 10);
+        vga_print_dec(secs10 / 10, attr);
+        vga_put_char('.', attr);
+        vga_print_dec(secs10 % 10, attr);
+        vga_print(secs10 < 100 ? "     " : "    ", attr);
+        vga_print(t->name, attr);
+        vga_put_char('\n', attr);
+    }
+}

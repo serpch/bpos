@@ -112,7 +112,7 @@ dap:
     dw KERNEL_ADDR >> 4             ; сегмент буфера (0x07E0 -> 0x7E00)
     dq 1                            ; стартовый LBA (0 — это мы)
 
-msg_boot     db "BpOS v1.2: bootloader started", 13, 10, 0
+msg_boot     db "BpOS v2.0: bootloader started", 13, 10, 0
 msg_ok       db "Kernel loaded, entering protected mode...", 13, 10, 0
 msg_disk_err db "DISK READ ERROR!", 13, 10, 0
 

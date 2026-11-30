@@ -1,7 +1,7 @@
 // ============================================
 // BpOS — простейший командный шелл
 // Команды: help, clear, echo, mem, memtest, ls, df, cat, touch, write, rm,
-//          uptime, sleep, gui, exit, version, reboot, halt
+//          uptime, sleep, run, ps, kill, gui, exit, version, reboot, halt
 // ============================================
 
 #include "types.h"
@@ -12,6 +12,7 @@
 #include "fs.h"
 #include "pit.h"
 #include "gui.h"
+#include "task.h"
 
 #define LINE_MAX 128
 
@@ -20,8 +21,11 @@ static int line_len = 0;
 
 static const u8 input_attr = VGA_LIGHT_GRAY;    // цвет вводимых символов
 
+static u32 prompt_version = 0;          // vga_version() сразу после вывода "> "
+
 static void prompt(void) {
     vga_print("> ", vga_attr(VGA_LIGHT_CYAN, VGA_BLACK));
+    prompt_version = vga_version();
 }
 
 static void print_2d(u32 v, u8 attr) {
@@ -68,6 +72,53 @@ static void cmd_sleep(const char* arg) {
     pit_sleep_ms(n * 1000);
 }
 
+int proc_spawn(const char* name);       // elf.c
+
+static void cmd_run(const char* name) {
+    u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
+    u8 err = vga_attr(VGA_LIGHT_RED, VGA_BLACK);
+    int pid = proc_spawn(name);
+    if (pid >= 0) {
+        vga_print("started pid ", attr);
+        vga_print_dec((u32)pid, vga_attr(VGA_YELLOW, VGA_BLACK));
+        vga_print(" (", attr);
+        vga_print(name, attr);
+        vga_print(")\n", attr);
+    } else if (pid == -1) {
+        vga_print("run: no such file: ", err);
+        vga_print(name, attr);
+        vga_put_char('\n', attr);
+    } else if (pid == -2) {
+        vga_print("run: not an x86_64 BpOS executable\n", err);
+    } else if (pid == -3) {
+        vga_print("run: out of memory or bad segment\n", err);
+    } else {
+        vga_print("run: too many tasks\n", err);
+    }
+}
+
+static void cmd_kill(const char* arg) {
+    u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
+    u8 err = vga_attr(VGA_LIGHT_RED, VGA_BLACK);
+    int pid = 0;
+    if (!*arg) {
+        vga_print("usage: kill <pid>\n", attr);
+        return;
+    }
+    for (; *arg; arg++) {
+        if (*arg < '0' || *arg > '9' || pid > 100000) {
+            vga_print("kill: bad pid\n", err);
+            return;
+        }
+        pid = pid * 10 + (*arg - '0');
+    }
+    int r = task_kill(pid);
+    if (r == -2)
+        vga_print("kill: pid 0 is the kernel\n", err);
+    else if (r == -1)
+        vga_print("kill: no such process\n", err);
+}
+
 static void cmd_help(void) {
     u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
     u8 cmd_attr = vga_attr(VGA_YELLOW, VGA_BLACK);
@@ -85,6 +136,9 @@ static void cmd_help(void) {
     vga_print("  rm ...   ", cmd_attr); vga_print("- remove file\n", attr);
     vga_print("  uptime   ", cmd_attr); vga_print("- time since boot (PIT)\n", attr);
     vga_print("  sleep N  ", cmd_attr); vga_print("- wait N seconds\n", attr);
+    vga_print("  run P    ", cmd_attr); vga_print("- start program P from disk (ELF)\n", attr);
+    vga_print("  ps       ", cmd_attr); vga_print("- list processes\n", attr);
+    vga_print("  kill N   ", cmd_attr); vga_print("- terminate process N\n", attr);
     vga_print("  gui      ", cmd_attr); vga_print("- graphical shell (QEMU/Bochs BGA)\n", attr);
     vga_print("  exit     ", cmd_attr); vga_print("- leave graphical shell\n", attr);
     vga_print("  version  ", cmd_attr); vga_print("- OS version info\n", attr);
@@ -140,6 +194,16 @@ static void shell_execute(char* cmd) {
             args[i] = 0;
             fs_write(args, args + i + 1);
         }
+    } else if (str_eq(cmd, "run")) {
+        vga_print("usage: run <program>   (e.g. run HELLO.ELF)\n", attr);
+    } else if (str_starts(cmd, "run ")) {
+        cmd_run(cmd + 4);
+    } else if (str_eq(cmd, "ps")) {
+        task_ps();
+    } else if (str_eq(cmd, "kill")) {
+        vga_print("usage: kill <pid>\n", attr);
+    } else if (str_starts(cmd, "kill ")) {
+        cmd_kill(cmd + 5);
     } else if (str_eq(cmd, "gui")) {
         if (gui_active())
             vga_print("already in graphical shell\n", attr);
@@ -158,8 +222,8 @@ static void shell_execute(char* cmd) {
     } else if (str_starts(cmd, "sleep ")) {
         cmd_sleep(cmd + 6);
     } else if (str_eq(cmd, "version")) {
-        vga_print("BpOS v1.2 - LBA boot + BFS free-space reuse\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
-        vga_print("kernel: x86_64, long mode, IRQ0 timer, IRQ1 kbd, IRQ12 mouse, BGA\n", attr);
+        vga_print("BpOS v2.0 - processes, ring 3, programs\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
+        vga_print("kernel: x86_64, ring 0/3, preemptive scheduler, int 0x80, ELF, BGA\n", attr);
     } else if (str_eq(cmd, "reboot")) {
         vga_print("rebooting...\n", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
         outb(0x64, 0xFE);           // импульс на контроллере клавиатуры
@@ -201,4 +265,41 @@ void shell_on_char(char c) {
         line[line_len++] = c;
         vga_put_char(c, attr);
     }
+}
+
+// --- вывод фоновых процессов поверх приглашения ---
+
+static volatile int need_prompt = 0;
+
+void shell_output_interrupted(void) {
+    need_prompt = 1;
+}
+
+void console_newline_if_needed(void) {
+    int r, c;
+    vga_cursor(&r, &c);
+    if (c == 0)
+        return;
+    if (line_len == 0 && vga_version() == prompt_version && c == 2) {
+        // на строке только пустое приглашение — стираем его, shell_poll вернёт
+        vga_backspace();
+        vga_backspace();
+        return;
+    }
+    vga_put_char('\n', vga_attr(VGA_LIGHT_GRAY, VGA_BLACK));
+}
+
+// когда процесс допечатал строку — вывести приглашение и набранное заново
+void shell_poll(void) {
+    if (!need_prompt)
+        return;
+    int r, c;
+    vga_cursor(&r, &c);
+    if (c != 0)
+        return;
+    need_prompt = 0;
+    u8 attr = vga_attr(input_attr, VGA_BLACK);
+    prompt();
+    for (int i = 0; i < line_len; i++)
+        vga_put_char(line[i], attr);
 }
