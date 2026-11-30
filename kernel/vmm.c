@@ -16,6 +16,7 @@
 #define PTE_RW 0x002ull
 #define PTE_U  0x004ull
 #define PTE_PS 0x080ull
+#define PTE_SHARED 0x200ull     // бит 9 (AVL): страница чужая (окно, шрифт) — vmm_destroy её не освобождает
 #define ADDR_MASK 0x000FFFFFFFFFF000ull
 
 static u64 kernel_cr3;
@@ -94,6 +95,26 @@ int vmm_map_user(u64 cr3, u64 vaddr) {
     return 0;
 }
 
+// отобразить чужую физическую страницу (буфер окна, шрифт); не освобождается в vmm_destroy
+int vmm_map_shared(u64 cr3, u64 vaddr, u64 paddr, int writable) {
+    if (vaddr < USER_BASE || vaddr >= USER_END)
+        return -1;
+    u64* pte = walk(cr3, vaddr, 1);
+    if (!pte)
+        return -1;
+    *pte = (paddr & ADDR_MASK) | PTE_P | PTE_U | PTE_SHARED | (writable ? PTE_RW : 0);
+    __asm__ volatile("invlpg (%0)" :: "r"(vaddr) : "memory");
+    return 0;
+}
+
+void vmm_unmap_shared(u64 cr3, u64 vaddr) {
+    u64* pte = walk(cr3, vaddr, 0);
+    if (pte && (*pte & PTE_SHARED)) {
+        *pte = 0;
+        __asm__ volatile("invlpg (%0)" :: "r"(vaddr) : "memory");
+    }
+}
+
 u64 vmm_lookup(u64 cr3, u64 vaddr) {
     if (vaddr < USER_BASE || vaddr >= USER_END)
         return 0;
@@ -115,7 +136,7 @@ void vmm_destroy(u64 cr3) {
                 continue;
             u64* pt = table(pd[i]);
             for (int j = 0; j < 512; j++)
-                if (pt[j] & PTE_P)
+                if ((pt[j] & PTE_P) && !(pt[j] & PTE_SHARED))
                     pmm_free_page((u32)(pt[j] & ADDR_MASK));
             pmm_free_page((u32)(pd[i] & ADDR_MASK));
         }

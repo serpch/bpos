@@ -5,6 +5,8 @@
 //   3 sleep(ms)               4 getpid()                5 uptime() -> тики (100 Гц)
 //   6 read(fd, buf, len)      7 open(name, flags)       8 close(fd)
 //   9 unlink(name)           10 readdir(i, name, size*) 11 sbrk(incr)
+//  12 win_create(w, h, title) 13 win_present(id)       14 win_event(ev*, flags)
+//  15 win_destroy(id)
 // read(0 | READ_NONBLOCK, ...) не ждёт: 0, если клавиш нет.
 // Выполняются с IF=0 на стеке ядра задачи. Все указатели проверяются
 // по таблицам страниц процесса (user_ptr_ok): ядро и чужая память
@@ -19,10 +21,12 @@
 #include "shell.h"
 #include "file.h"
 #include "fs.h"
+#include "appwin.h"
 
 enum {
     SYS_EXIT = 0, SYS_WRITE, SYS_YIELD, SYS_SLEEP, SYS_GETPID, SYS_UPTIME,
     SYS_READ, SYS_OPEN, SYS_CLOSE, SYS_UNLINK, SYS_READDIR, SYS_SBRK,
+    SYS_WIN_CREATE, SYS_WIN_PRESENT, SYS_WIN_EVENT, SYS_WIN_DESTROY,
 };
 
 #define IO_MAX        (64 * 1024)       // за один read/write
@@ -156,6 +160,38 @@ u64 syscall_dispatch(struct frame* f) {
 
     case SYS_SBRK:
         r = (long)task_sbrk((long)f->rdi);
+        break;
+
+    case SYS_WIN_CREATE: {
+        // win_create(w, h, title) -> id; пиксели по WIN_VADDR(id)
+        char title[24];
+        if (copy_user_str(title, f->rdx, 24) < 0)
+            break;
+        r = appwin_create(slot, task_current_pid(), current_cr3(), (int)f->rdi, (int)f->rsi, title);
+        if (r >= 0)
+            shell_detach_foreground(task_current_pid());    // оконной программе терминал не нужен
+        break;
+    }
+    case SYS_WIN_PRESENT:
+        r = appwin_present(slot, (int)f->rdi);
+        break;
+    case SYS_WIN_EVENT: {
+        // win_event(ev*, flags): 1 — событие, 0 — нет (READ_NONBLOCK), иначе ждём
+        if (!user_ok(f->rdi, sizeof(struct win_event)))
+            break;
+        struct win_event ev;
+        if (appwin_next_event(slot, &ev)) {
+            *(struct win_event*)(uptr)f->rdi = ev;
+            r = 1;
+        } else if (f->rsi & READ_NONBLOCK) {
+            r = 0;
+        } else {
+            return task_wait_input(f);  // уснуть до события и повторить вызов
+        }
+        break;
+    }
+    case SYS_WIN_DESTROY:
+        r = appwin_destroy(slot, current_cr3(), (int)f->rdi);
         break;
 
     case SYS_YIELD:

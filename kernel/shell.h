@@ -12,6 +12,7 @@ int  console_read(u8* dst, u32 len);    // забрать до len байт вв
 int  console_input_pending(void);
 int  shell_is_foreground(int pid);
 void shell_foreground_exited(void);     // из task_reap: вернуть приглашение
+void shell_detach_foreground(int pid);  // процесс ушёл в окно: шелл снова принимает команды
 
 // вывод фоновых процессов идёт поверх приглашения шелла:
 // shell_output_interrupted() отмечает это, shell_poll() (цикл задачи 0)

@@ -77,6 +77,23 @@ void gfx_fill(int x, int y, int w, int h, u32 color) {
     }
 }
 
+// скопировать картинку w x h (32 бита на точку) с обрезкой по экрану
+void gfx_blit(int x, int y, int w, int h, const u32* src) {
+    int sx = 0, sy = 0, cw = w, ch = h;
+    if (x < 0) { sx = -x; cw += x; x = 0; }
+    if (y < 0) { sy = -y; ch += y; y = 0; }
+    if (x + cw > GFX_W) cw = GFX_W - x;
+    if (y + ch > GFX_H) ch = GFX_H - y;
+    if (cw <= 0 || ch <= 0)
+        return;
+    for (int j = 0; j < ch; j++) {
+        const u32* s = src + (sy + j) * w + sx;
+        u32* d = back + (y + j) * GFX_W + x;
+        for (int i = 0; i < cw; i++)
+            d[i] = s[i];
+    }
+}
+
 void gfx_frame(int x, int y, int w, int h, u32 color) {
     gfx_fill(x, y, w, 1, color);
     gfx_fill(x, y + h - 1, w, 1, color);

@@ -15,6 +15,7 @@ void gfx_leave(void);           // вернуть текстовый режим 
 
 void gfx_fill(int x, int y, int w, int h, u32 color);
 void gfx_frame(int x, int y, int w, int h, u32 color);   // контур 1 px
+void gfx_blit(int x, int y, int w, int h, const u32* src);   // картинка с обрезкой
 void gfx_char(int x, int y, char c, u32 fg, u32 bg);    // 8x16, шрифт BIOS
 void gfx_text(int x, int y, const char* s, u32 fg, u32 bg);
 void gfx_cursor(int x, int y);  // стрелка мыши

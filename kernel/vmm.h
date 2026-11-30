@@ -9,10 +9,16 @@
 #define USER_STACK_TOP 0x7FFFF000ull
 #define USER_STACK_SIZE (16 * 1024)
 
+// общие отображения: шрифт BIOS (только чтение) и буферы окон программ
+#define FONT_VADDR     0x5FFFF000ull
+#define WIN_VADDR(id)  (0x60000000ull + (u64)(id) * 0x01000000ull)
+
 void vmm_init(void);                    // запомнить таблицы ядра
 u64  vmm_kernel_cr3(void);
 u64  vmm_create(void);                  // новый PML4 процесса (0 — нет памяти)
 int  vmm_map_user(u64 cr3, u64 vaddr);  // выделить и отобразить обнулённую страницу
+int  vmm_map_shared(u64 cr3, u64 vaddr, u64 paddr, int writable);  // чужая страница (окно, шрифт)
+void vmm_unmap_shared(u64 cr3, u64 vaddr);
 u64  vmm_lookup(u64 cr3, u64 vaddr);    // физический адрес страницы или 0
 void vmm_destroy(u64 cr3);              // освободить всё пространство пользователя
 int  user_ptr_ok(u64 cr3, u64 ptr, u64 len);

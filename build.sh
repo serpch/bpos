@@ -31,7 +31,7 @@ mkdir -p build
 # --- ядро: точка входа (asm) + стабы прерываний (asm) + C-код ---
 "$NASM" -f elf64 kernel/kernel_entry.asm -o build/kernel_entry.o
 "$NASM" -f elf64 kernel/interrupts.asm -o build/interrupts.o
-KERNEL_SRC="vga idt gdt task vmm syscall file elf pit event pci gfx mouse gui keyboard mem ata fs shell kernel"
+KERNEL_SRC="vga idt gdt task vmm syscall file appwin elf pit event pci gfx mouse gui keyboard mem ata fs shell kernel"
 KERNEL_OBJ=""
 for name in $KERNEL_SRC; do
     "$ZIG" cc $ZIGFLAGS -c "kernel/$name.c" -o "build/$name.o"
@@ -53,18 +53,20 @@ if [ "$KSIZE" -gt "$KERNEL_MAX" ]; then
 fi
 truncate -s $KERNEL_MAX build/kernel.bin
 
-# --- программы пользователя: user/*.c (кроме libbp.c) -> build/user/NAME.ELF ---
+# --- программы пользователя: user/*.c (кроме библиотек libbp.c, gui.c) -> build/user/NAME.ELF ---
 USERFLAGS="-target x86_64-freestanding-none -ffreestanding -fno-stack-protector -fno-builtin -fno-pic -mno-sse -mno-sse2 -mno-mmx -O2"
 mkdir -p build/user
 "$NASM" -f elf64 user/crt0.asm -o build/user/crt0.o
 "$ZIG" cc $USERFLAGS -c user/libbp.c -o build/user/libbp.o
+"$ZIG" cc $USERFLAGS -c user/gui.c -o build/user/libgui.o
 for src in user/*.c; do
     name=$(basename "$src" .c)
     [ "$name" = "libbp" ] && continue
+    [ "$name" = "gui" ] && continue
     upper=$(echo "$name" | tr 'a-z' 'A-Z')
     "$ZIG" cc $USERFLAGS -c "$src" -o "build/user/$name.o"
     "$ZIG" cc $USERFLAGS -nostdlib -static -T user/link.ld -Wl,-e,_start -s \
-        build/user/crt0.o build/user/libbp.o "build/user/$name.o" -o "build/user/$upper.ELF"
+        build/user/crt0.o build/user/libbp.o build/user/libgui.o "build/user/$name.o" -o "build/user/$upper.ELF"
     usize=$(stat -c%s "build/user/$upper.ELF")
     if [ "$usize" -gt $((255 * 512)) ]; then
         echo "program too big for BFS: $upper.ELF ($usize bytes)" >&2

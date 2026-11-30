@@ -116,6 +116,11 @@ int proc_spawn(const char* name, int argc, char** argv) {
             vmm_destroy(cr3);
             goto out;
         }
+    // шрифт BIOS 8x16 (страница 0x1000) — только для чтения, для libgui
+    if (vmm_map_shared(cr3, FONT_VADDR, 0x1000, 0) != 0) {
+        vmm_destroy(cr3);
+        goto out;
+    }
     if (eh->entry < USER_BASE || !vmm_lookup(cr3, eh->entry)) {
         vmm_destroy(cr3);
         rc = -2;

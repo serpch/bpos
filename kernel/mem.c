@@ -69,6 +69,16 @@ static u32 alloc_run(u32 pages) {
     return 0;
 }
 
+// непрерывные страницы, выровненные на 4 КБ (буферы окон программ)
+u32 pmm_alloc_pages(u32 n) {
+    return n ? alloc_run(n) : 0;
+}
+
+void pmm_free_pages(u32 addr, u32 n) {
+    for (u32 i = 0; i < n; i++)
+        pmm_free_page(addr + i * PAGE_SIZE);
+}
+
 // заголовок блока — 16 байт: число страниц + выравнивание,
 // чтобы указатель из kmalloc был выровнен на 16 (ABI x86_64)
 #define KMALLOC_HDR 16

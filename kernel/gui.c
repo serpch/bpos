@@ -1,7 +1,8 @@
 // ============================================
 // BpOS — графическая оболочка
 // Рабочий стол с градиентом, верхняя панель с часами, иконки,
-// окна «Терминал» (консоль 80x25 из vga.c) и «Файлы» (BFS).
+// окна «Терминал» (консоль 80x25 из vga.c), «Файлы» (BFS) и окна
+// программ (appwin.c: пиксели из общего с процессом буфера).
 // Окна поднимаются кликом, перетаскиваются за заголовок,
 // закрываются кнопкой [x]. Закрытие терминала или команда
 // exit возвращают текстовый режим.
@@ -16,12 +17,14 @@
 #include "fs.h"
 #include "pit.h"
 #include "shell.h"
+#include "appwin.h"
 
 #define TOPBAR_H 24
 #define TITLE_H  22
 #define BORDER   2
 
-enum { WIN_TERM = 0, WIN_FILES = 1, WIN_COUNT = 2 };
+// 0 — терминал, 1 — файлы, 2.. — окна программ (WIN_APP + индекс appwin)
+enum { WIN_TERM = 0, WIN_FILES = 1, WIN_APP = 2, WIN_COUNT = 2 + APPWIN_MAX };
 
 struct window {
     int x, y, w, h;
@@ -34,7 +37,10 @@ static struct window wins[WIN_COUNT] = {
     { 110, 34, 640 + 2 * BORDER, 400 + TITLE_H + BORDER, "Terminal", 1 },
     { 470, 468, 300, 126, "Files", 1 },
 };
-static int zorder[WIN_COUNT] = { WIN_FILES, WIN_TERM };   // последний — сверху
+// порядок наложения, последний — сверху; невидимые окна просто пропускаются
+static int zorder[WIN_COUNT] = { 2, 3, 4, 5, 6, 7, 8, 9, WIN_FILES, WIN_TERM };
+static int capture = -1;                // окно программы, где нажата кнопка мыши
+static int cascade = 0;
 
 // иконки рабочего стола
 struct icon { int x, y; const char* label; int win; };
@@ -83,6 +89,47 @@ static int inside(int px, int py, int x, int y, int w, int h) {
     return px >= x && py >= y && px < x + w && py < y + h;
 }
 
+// верхнее видимое окно под точкой или -1
+static int window_at(int px, int py) {
+    for (int i = WIN_COUNT - 1; i >= 0; i--) {
+        struct window* w = &wins[zorder[i]];
+        if (w->visible && inside(px, py, w->x, w->y, w->w, w->h))
+            return zorder[i];
+    }
+    return -1;
+}
+
+// --- окна программ (вызывает appwin.c) ---
+
+void gui_app_open(int aw, int w, int h, const char* title) {
+    struct window* win = &wins[WIN_APP + aw];
+    win->w = w + 2 * BORDER;
+    win->h = h + TITLE_H + BORDER;
+    win->x = 140 + cascade * 28;        // «лесенкой», чтобы окна не легли одно на другое
+    win->y = 40 + cascade * 24;
+    cascade = (cascade + 1) % 6;
+    if (win->x + win->w > GFX_W)
+        win->x = GFX_W - win->w;
+    if (win->y + win->h > GFX_H)
+        win->y = GFX_H - win->h;
+    if (win->x < 0) win->x = 0;
+    if (win->y < TOPBAR_H) win->y = TOPBAR_H;
+    win->title = title;
+    win->visible = 1;
+    raise_window(WIN_APP + aw);
+    dirty = 1;
+}
+
+void gui_app_close(int aw) {
+    int id = WIN_APP + aw;
+    wins[id].visible = 0;
+    if (capture == id)
+        capture = -1;
+    if (drag_win == id)
+        drag_win = -1;
+    dirty = 1;
+}
+
 // --- отрисовка ---
 
 static void two_digits(char* p, u32 v) {
@@ -99,7 +146,7 @@ static void draw_desktop(void) {
     gfx_fill(0, TOPBAR_H - 1, GFX_W, 1, RGB(70, 80, 100));
     gfx_text(10, 4, "BpOS", RGB(120, 220, 120), GFX_TRANSPARENT);
     gfx_text(11, 4, "BpOS", RGB(120, 220, 120), GFX_TRANSPARENT);    // «жирный»
-    gfx_text(54, 4, "v2.1 graphical shell", RGB(170, 175, 190), GFX_TRANSPARENT);
+    gfx_text(54, 4, "v2.2 graphical shell", RGB(170, 175, 190), GFX_TRANSPARENT);
 
     u32 s = pit_ticks() / PIT_FREQ;
     char clock[] = "up 00:00:00";
@@ -181,6 +228,15 @@ static void draw_files(int cx, int cy, int cw, int ch) {
         gfx_text(cx + 8, cy + 24, "(no files)", RGB(120, 120, 130), GFX_TRANSPARENT);
 }
 
+// окно программы: копируем её буфер пикселей в клиентскую область
+static void draw_app(int aw, int cx, int cy) {
+    int w, h;
+    const u32* px = appwin_pixels(aw, &w, &h);
+    if (!px)
+        return;
+    gfx_blit(cx, cy, w, h, px);
+}
+
 static void draw_window(int id, int is_top) {
     struct window* w = &wins[id];
     u32 title_bg = is_top ? RGB(40, 95, 180) : RGB(105, 110, 125);
@@ -199,8 +255,10 @@ static void draw_window(int id, int is_top) {
     int cw = w->w - 2 * BORDER, ch = w->h - TITLE_H - BORDER;
     if (id == WIN_TERM)
         draw_terminal(cx, cy);
-    else
+    else if (id == WIN_FILES)
         draw_files(cx, cy, cw, ch);
+    else
+        draw_app(id - WIN_APP, cx, cy);
 }
 
 static void redraw(void) {
@@ -232,6 +290,8 @@ int gui_start(void) {
 }
 
 static void gui_stop(void) {
+    appwin_kill_all();                  // окна программ без GUI не живут
+    capture = -1;
     active = 0;
     gfx_leave();
     vga_set_gui(0);
@@ -256,9 +316,18 @@ static void on_click(void) {
             continue;
         raise_window(id);
         if (inside(mx, my, w->x + w->w - 20, w->y + 3, 16, 16)) {
+            if (id >= WIN_APP) {                // [x] у программы: пусть решает сама
+                struct win_event ev = { WE_CLOSE, 0, 0, 0, 0, 0 };
+                appwin_post(id - WIN_APP, &ev);
+                return;
+            }
             w->visible = 0;                     // [x]
             if (id == WIN_TERM)
                 gui_request_exit();
+        } else if (id >= WIN_APP && my >= w->y + TITLE_H) {
+            capture = id;                       // нажатие внутри окна программы
+            struct win_event ev = { WE_MOUSE_DOWN, 0, mx - w->x - BORDER, my - w->y - TITLE_H, 1, 0 };
+            appwin_post(id - WIN_APP, &ev);
         } else if (my < w->y + TITLE_H) {
             drag_win = id;                      // тащим за заголовок
             drag_dx = mx - w->x;
@@ -277,8 +346,13 @@ static void on_click(void) {
 
 void gui_handle_event(const struct event* e) {
     if (e->type == EV_KEY) {
-        if (top_window() == WIN_TERM)
+        int top = top_window();
+        if (top == WIN_TERM) {
             console_key(e->key);
+        } else if (top >= WIN_APP) {            // клавиши — окну программы сверху
+            struct win_event ev = { WE_KEY, 0, 0, 0, 0, e->key };
+            appwin_post(top - WIN_APP, &ev);
+        }
     } else if (e->type == EV_MOUSE) {
         mx += e->dx;
         my += e->dy;
@@ -288,10 +362,32 @@ void gui_handle_event(const struct event* e) {
         if (my > GFX_H - 1) my = GFX_H - 1;
 
         int left = e->buttons & 1, was = prev_buttons & 1;
-        if (left && !was)
+        if (left && !was) {
             on_click();
-        else if (!left)
+        } else if (!left) {
             drag_win = -1;
+            if (was && capture >= 0) {          // отпустили кнопку после нажатия в окне
+                struct window* w = &wins[capture];
+                struct win_event ev = { WE_MOUSE_UP, 0, mx - w->x - BORDER, my - w->y - TITLE_H, 0, 0 };
+                appwin_post(capture - WIN_APP, &ev);
+                capture = -1;
+            }
+        }
+        if (e->dx || e->dy) {                   // движение — окну с захватом или под курсором
+            int target = capture;
+            if (target < 0) {
+                int under = window_at(mx, my);
+                struct window* u = &wins[under < 0 ? 0 : under];
+                if (under >= WIN_APP && my >= u->y + TITLE_H)
+                    target = under;
+            }
+            if (target >= 0 && drag_win < 0) {
+                struct window* w = &wins[target];
+                struct win_event ev = { WE_MOUSE_MOVE, 0, mx - w->x - BORDER, my - w->y - TITLE_H,
+                                        (u32)(e->buttons & 1), 0 };
+                appwin_post(target - WIN_APP, &ev);
+            }
+        }
         if (left && drag_win >= 0) {
             struct window* w = &wins[drag_win];
             w->x = mx - drag_dx;
@@ -315,6 +411,7 @@ void gui_tick(void) {
     if (t / PIT_FREQ != last_sec) { last_sec = t / PIT_FREQ; dirty = 1; }
     if (t / 50 != last_blink)     { last_blink = t / 50;     dirty = 1; }
     if (vga_version() != last_vga) { last_vga = vga_version(); dirty = 1; }
+    if (appwin_take_dirty())       dirty = 1;
     if (dirty)
         redraw();
 }

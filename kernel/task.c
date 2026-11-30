@@ -24,6 +24,7 @@
 #include "pit.h"
 #include "shell.h"
 #include "file.h"
+#include "appwin.h"
 
 #define KSTACK_SIZE (16 * 1024)
 
@@ -287,6 +288,7 @@ void task_reap(void) {
             shell_output_interrupted();
         }
         file_close_all(i);              // несохранённые файлы теряются
+        appwin_destroy_all(i);          // окна процесса исчезают с экрана
         if (fg)
             shell_foreground_exited();
         vmm_destroy(t->cr3);

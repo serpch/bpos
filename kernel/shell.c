@@ -291,7 +291,7 @@ static void shell_execute(char* cmd) {
     } else if (str_starts(cmd, "sleep ")) {
         cmd_sleep(cmd + 6);
     } else if (str_eq(cmd, "version")) {
-        vga_print("BpOS v2.1 - programs: input, files, heap, ANSI\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
+        vga_print("BpOS v2.2 - windows for programs\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
         vga_print("kernel: x86_64, ring 0/3, preemptive scheduler, int 0x80, ELF, BGA\n", attr);
     } else if (str_eq(cmd, "reboot")) {
         vga_print("rebooting...\n", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
@@ -337,6 +337,16 @@ void console_key(u8 c) {
     }
     if (c == '\n' || c == '\b' || (c >= 32 && c < 127))
         shell_on_char((char)c);         // стрелки и прочие коды шеллу не нужны
+}
+
+// процесс открыл окно: терминал ему больше не нужен — вернуть приглашение
+void shell_detach_foreground(int pid) {
+    if (!pid || pid != fg_pid)
+        return;
+    fg_pid = 0;
+    in_head = in_tail = 0;
+    console_newline_if_needed();
+    shell_output_interrupted();
 }
 
 void shell_foreground_exited(void) {
