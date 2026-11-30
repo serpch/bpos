@@ -1,0 +1,15 @@
+# результат сборки (bash build.sh)
+build/
+
+# тулчейн: бинарники NASM и Zig кладутся локально, в репозиторий не идут
+tools/nasm/
+tools/zig/
+
+# мусор Python и редакторов
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+
+# артефакт Windows: перенаправление в /dev/null из нативных программ создаёт файл nul
+nul

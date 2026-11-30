@@ -1,0 +1,81 @@
+// ============================================
+// BpOS — ядро на C (x86_64, long mode, freestanding)
+// Точка входа kmain() вызывается из kernel_entry.asm
+// ============================================
+
+#include "types.h"
+#include "vga.h"
+#include "mem.h"
+#include "fs.h"
+#include "shell.h"
+#include "pit.h"
+#include "event.h"
+#include "gui.h"
+
+void idt_init(void);
+void keyboard_init(void);
+void mouse_init(void);
+
+static void step(const char* what) {
+    vga_print(what, vga_attr(VGA_LIGHT_GRAY, VGA_BLACK));
+}
+
+static void ok(void) {
+    vga_print("OK\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
+}
+
+void kmain(void) {
+    vga_clear(vga_attr(VGA_LIGHT_GRAY, VGA_BLACK));
+
+    vga_print("========================================\n", vga_attr(VGA_DARK_GRAY, VGA_BLACK));
+    vga_print(" BpOS v1.1 - graphical shell (x86_64)\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
+    vga_print("========================================\n\n", vga_attr(VGA_DARK_GRAY, VGA_BLACK));
+
+    step("Setting up IDT (256 vectors)... ");
+    idt_init();
+    ok();
+
+    step("Remapping PIC, enabling IRQ1... ");
+    keyboard_init();
+    ok();
+
+    step("Starting PIT timer (IRQ0, 100 Hz)... ");
+    pit_init(PIT_FREQ);
+    ok();
+
+    step("PS/2 mouse (IRQ12)... ");
+    mouse_init();
+    ok();
+
+    step("Init memory (heap 1MB..16MB)... ");
+    mem_init();
+    ok();
+
+    step("Mounting BFS (LBA 64)... ");
+    if (fs_init() == 0)
+        ok();
+    else
+        vga_print("FAIL\n", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
+
+    step("Enabling interrupts... ");
+    __asm__ volatile("sti");
+    vga_print("OK\n\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
+
+    vga_print("BpOS shell. Type 'help' for commands, 'gui' for desktop.\n",
+              vga_attr(VGA_LIGHT_GRAY, VGA_BLACK));
+    shell_init();
+
+    // главный цикл: драйверы кладут события в очередь из IRQ,
+    // здесь они разбираются уже вне контекста прерывания
+    for (;;) {
+        struct event e;
+        while (event_pop(&e)) {
+            if (gui_active())
+                gui_handle_event(&e);
+            else if (e.type == EV_KEY)
+                shell_on_char(e.key);
+        }
+        gui_tick();                     // перерисовка рабочего стола при изменениях
+        __asm__ volatile("hlt");
+    }
+}

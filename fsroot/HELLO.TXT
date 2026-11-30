@@ -1,0 +1,2 @@
+Hello from BpOS filesystem!
+Typed by keyboard, printed by kernel, read from disk.

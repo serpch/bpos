@@ -1,0 +1,147 @@
+; ============================================
+; BpOS — загрузочный сектор (stage 1)
+; Собирается: nasm -f bin boot.asm -o boot.bin
+; BIOS грузит нас по адресу 0x7C00 в реальном режиме.
+; Грузим ядро с диска, открываем A20, включаем
+; защищённый режим (32 бита) и прыгаем в ядро
+; (в long mode ядро переходит само, см. kernel_entry.asm).
+; ============================================
+
+[BITS 16]
+[ORG 0x7C00]
+
+KERNEL_SECTORS  equ 62              ; сколько секторов ядра читать (31 КБ, LBA 1..62 — одна дорожка CHS)
+KERNEL_ADDR     equ 0x7E00          ; куда грузить ядро (сразу после бутсектора)
+FONT_ADDR       equ 0x1000          ; копия шрифта 8x16 из VGA BIOS (4 КБ)
+
+start:
+    cli
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov sp, 0x7C00                  ; стек растёт вниз от загрузчика
+    sti
+
+    mov [boot_drive], dl            ; BIOS кладёт номер диска в DL
+
+    mov si, msg_boot
+    call print
+
+    ; --- загрузка ядра с диска через INT 13h (CHS) ---
+    mov ah, 0x02                    ; функция: читать секторы
+    mov al, KERNEL_SECTORS          ; количество секторов
+    mov ch, 0                       ; цилиндр 0
+    mov cl, 2                       ; сектор 2 (сектор 1 — это мы)
+    mov dh, 0                       ; головка 0
+    mov dl, [boot_drive]
+    mov bx, KERNEL_ADDR
+    int 0x13
+    jc disk_error
+
+    mov si, msg_ok
+    call print
+
+    ; --- шрифт 8x16 из VGA BIOS -> 0000:1000 (для графической оболочки) ---
+    ; int 10h AX=1130h BH=06h: ES:BP = таблица 256 символов по 16 байт
+    push ds
+    mov ax, 0x1130
+    mov bh, 0x06
+    int 0x10
+    push es
+    pop ds
+    mov si, bp
+    xor ax, ax
+    mov es, ax
+    mov di, FONT_ADDR
+    mov cx, 256 * 16
+    cld
+    rep movsb
+    pop ds
+
+    ; --- открываем линию A20 (быстрый метод, порт 0x92) ---
+    in al, 0x92
+    or al, 00000010b                ; бит 1 = A20 enable
+    and al, 11111110b               ; бит 0 = reset, его трогать нельзя
+    out 0x92, al
+
+    ; --- переход в защищённый режим ---
+    cli                             ; прерывания нам больше не нужны
+    lgdt [gdt_descriptor]           ; загружаем GDT
+    mov eax, cr0
+    or eax, 1                       ; бит PE (Protection Enable)
+    mov cr0, eax
+    jmp CODE_SEG:init_pm            ; дальний прыжок сбрасывает конвейер
+                                    ; и загружает CS селектором кода
+
+disk_error:
+    mov si, msg_disk_err
+    call print
+
+.hang16:
+    hlt
+    jmp .hang16
+
+; --- print: вывод ASCIIZ-строки через BIOS teletype (int 10h) ---
+; ввод: SI = указатель на строку
+print:
+    lodsb
+    or al, al
+    jz .done
+    mov ah, 0x0E
+    int 0x10
+    jmp print
+.done:
+    ret
+
+boot_drive  db 0
+
+msg_boot     db "BpOS v1.1: bootloader started", 13, 10, 0
+msg_ok       db "Kernel loaded, entering protected mode...", 13, 10, 0
+msg_disk_err db "DISK READ ERROR!", 13, 10, 0
+
+; ============================================
+; GDT — таблица дескрипторов сегментов.
+; Плоская модель: код и данные покрывают все 4 ГБ с базой 0.
+; ============================================
+gdt_start:
+    dq 0                            ; обязательный нулевой дескриптор
+gdt_code:                           ; сегмент кода: base=0, limit=4GB, exec/read
+    dw 0xFFFF                       ; limit[15:0]
+    dw 0x0000                       ; base[15:0]
+    db 0x00                         ; base[23:16]
+    db 10011010b                    ; P=1, DPL=0, S=1, type=1010 (code, readable)
+    db 11001111b                    ; G=1, D/B=1, limit[19:16]=1111
+    db 0x00                         ; base[31:24]
+gdt_data:                           ; сегмент данных: base=0, limit=4GB, read/write
+    dw 0xFFFF
+    dw 0x0000
+    db 0x00
+    db 10010010b                    ; P=1, DPL=0, S=1, type=0010 (data, writable)
+    db 11001111b
+    db 0x00
+gdt_end:
+
+gdt_descriptor:
+    dw gdt_end - gdt_start - 1      ; размер таблицы минус 1
+    dd gdt_start                    ; линейный адрес таблицы
+
+CODE_SEG equ gdt_code - gdt_start   ; 0x08
+DATA_SEG equ gdt_data - gdt_start   ; 0x10
+
+; ============================================
+; Точка входа в 32-битном режиме (ещё внутри бутсектора)
+; ============================================
+[BITS 32]
+init_pm:
+    mov ax, DATA_SEG                ; перезагружаем сегментные регистры
+    mov ds, ax                      ; селектором данных
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    mov ss, ax
+    mov esp, 0x90000                ; новый стек подальше от кода
+    jmp KERNEL_ADDR                 ; передаём управление 32-битному ядру
+
+times 510 - ($ - $$) db 0           ; добить нулями до 510 байт
+dw 0xAA55                           ; сигнатура загрузочного сектора
