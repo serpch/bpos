@@ -28,7 +28,7 @@ void kmain(void) {
     vga_clear(vga_attr(VGA_LIGHT_GRAY, VGA_BLACK));
 
     vga_print("========================================\n", vga_attr(VGA_DARK_GRAY, VGA_BLACK));
-    vga_print(" BpOS v1.1 - graphical shell (x86_64)\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
+    vga_print(" BpOS v1.2 - LBA boot + BFS free-space reuse\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
     vga_print("========================================\n\n", vga_attr(VGA_DARK_GRAY, VGA_BLACK));
 
     step("Setting up IDT (256 vectors)... ");
@@ -51,7 +51,7 @@ void kmain(void) {
     mem_init();
     ok();
 
-    step("Mounting BFS (LBA 64)... ");
+    step("Mounting BFS (LBA 128)... ");
     if (fs_init() == 0)
         ok();
     else

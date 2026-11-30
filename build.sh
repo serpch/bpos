@@ -42,11 +42,12 @@ done
     -o build/kernel.elf
 "$ZIG" objcopy -O binary build/kernel.elf build/kernel.bin
 
-# ядро должно быть ровно 62 сектора (загрузчик читает 62)
-KERNEL_MAX=31744
+# ядро — ровно 127 секторов (загрузчик читает LBA 1..127 через INT 13h AH=42h)
+KERNEL_MAX=65024
 KSIZE=$(stat -c%s build/kernel.bin)
+echo "kernel: $KSIZE / $KERNEL_MAX bytes"
 if [ "$KSIZE" -gt "$KERNEL_MAX" ]; then
-    echo "kernel too big: $KSIZE > $KERNEL_MAX bytes (62 sectors)" >&2
+    echo "kernel too big: $KSIZE > $KERNEL_MAX bytes (127 sectors)" >&2
     exit 1
 fi
 truncate -s $KERNEL_MAX build/kernel.bin
@@ -55,9 +56,9 @@ truncate -s $KERNEL_MAX build/kernel.bin
 export MSYS2_ARG_CONV_EXCL='*'
 wsl -e python3 tools/mkfs.py fsroot build/fs.bin
 
-# --- образ: boot (LBA0) + kernel (LBA1..62) + pad до LBA64 + FS ---
+# --- образ: boot (LBA0) + kernel (LBA1..127) + FS с LBA128 ---
 cat build/boot.bin build/kernel.bin > build/bpos.img
-truncate -s 32768 build/bpos.img        # 64 сектора * 512
+truncate -s 65536 build/bpos.img        # 128 секторов * 512
 cat build/fs.bin >> build/bpos.img
 
 echo "OK: build/bpos.img ($(stat -c%s build/bpos.img 2>/dev/null || stat -f%z build/bpos.img) bytes)"

@@ -1,6 +1,6 @@
 // ============================================
 // BpOS — простейший командный шелл
-// Команды: help, clear, echo, mem, memtest, ls, cat, touch, write, rm,
+// Команды: help, clear, echo, mem, memtest, ls, df, cat, touch, write, rm,
 //          uptime, sleep, gui, exit, version, reboot, halt
 // ============================================
 
@@ -78,6 +78,7 @@ static void cmd_help(void) {
     vga_print("  mem      ", cmd_attr); vga_print("- memory stats\n", attr);
     vga_print("  memtest  ", cmd_attr); vga_print("- allocator self-test\n", attr);
     vga_print("  ls       ", cmd_attr); vga_print("- list files (BFS)\n", attr);
+    vga_print("  df       ", cmd_attr); vga_print("- disk usage (BFS)\n", attr);
     vga_print("  cat ...  ", cmd_attr); vga_print("- print file content\n", attr);
     vga_print("  touch .. ", cmd_attr); vga_print("- create empty file\n", attr);
     vga_print("  write .. ", cmd_attr); vga_print("- write text to file\n", attr);
@@ -114,6 +115,8 @@ static void shell_execute(char* cmd) {
         mem_self_test();
     } else if (str_eq(cmd, "ls")) {
         fs_list();
+    } else if (str_eq(cmd, "df")) {
+        fs_df();
     } else if (str_eq(cmd, "cat")) {
         vga_print("usage: cat <file>\n", attr);
     } else if (str_starts(cmd, "cat ")) {
@@ -155,7 +158,7 @@ static void shell_execute(char* cmd) {
     } else if (str_starts(cmd, "sleep ")) {
         cmd_sleep(cmd + 6);
     } else if (str_eq(cmd, "version")) {
-        vga_print("BpOS v1.1 - graphical shell\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
+        vga_print("BpOS v1.2 - LBA boot + BFS free-space reuse\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
         vga_print("kernel: x86_64, long mode, IRQ0 timer, IRQ1 kbd, IRQ12 mouse, BGA\n", attr);
     } else if (str_eq(cmd, "reboot")) {
         vga_print("rebooting...\n", vga_attr(VGA_LIGHT_RED, VGA_BLACK));

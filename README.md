@@ -11,7 +11,7 @@
 os/
 ├── boot/
 │   └── boot.asm           # загрузочный сектор (stage 1): грузит ядро с диска
-│                          # (int 13h), копирует шрифт 8x16 из VGA BIOS в 0x1000,
+│                          # (int 13h AH=42h, LBA), копирует шрифт 8x16 из VGA BIOS в 0x1000,
 │                          # открывает A20, настраивает GDT и включает
 │                          # защищённый режим (32 бита)
 ├── kernel/
@@ -30,12 +30,12 @@ os/
 │   │                      # текст шрифтом BIOS, курсор мыши
 │   ├── gui.c / gui.h      # графическая оболочка: рабочий стол, панель, иконки,
 │   │                      # окна «Терминал» и «Файлы», перетаскивание, z-порядок
-│   ├── shell.c / shell.h  # шелл: help/clear/echo/version/mem/memtest/ls/cat/touch/write/rm/
+│   ├── shell.c / shell.h  # шелл: help/clear/echo/version/mem/memtest/ls/df/cat/touch/write/rm/
 │   │                      # uptime/sleep/gui/exit/reboot/halt
 │   ├── mem.c / mem.h      # менеджер памяти: bitmap-аллокатор страниц (1..16 МБ), kmalloc/kfree
 │   ├── ata.c / ata.h      # драйвер ATA (PIO-режим, LBA28, чтение и запись секторов + flush cache)
-│   ├── fs.c / fs.h        # файловая система BFS (read-write): суперблок + директория на LBA 64,
-│   │                      # запись дописывается в конец FS, директория сохраняется на диск
+│   ├── fs.c / fs.h        # файловая система BFS (read-write): суперблок + директория на LBA 128,
+│   │                      # место для данных — first-fit в свободных промежутках, df
 │   ├── vga.c / vga.h      # консоль 80x25: теневой буфер, цвета, скроллинг; в GUI её рисует
 │   │                      # окно «Терминал»; возврат в режим 03h после графики
 │   ├── io.h               # inb/outb/inw/outw/inl/outl/io_wait (порты ввода-вывода)
@@ -66,16 +66,18 @@ tools/zig/zig.exe cc -target x86_64-freestanding-none -mno-red-zone -mcmodel=sma
 tools/zig/zig.exe cc ... -nostdlib -T kernel/link.ld \
     -Wl,--no-gc-sections -Wl,-e,kstart build/*.o -o build/kernel.elf
 tools/zig/zig.exe objcopy -O binary build/kernel.elf build/kernel.bin
-truncate -s 31744 build/kernel.bin    # 62 сектора (LBA 1..62), больше загрузчик не читает
+truncate -s 65024 build/kernel.bin    # 127 секторов (LBA 1..127), больше загрузчик не читает
 wsl -e python3 tools/mkfs.py fsroot build/fs.bin
 cat build/boot.bin build/kernel.bin > build/bpos.img
-truncate -s 32768 build/bpos.img      # pad до LBA 64
+truncate -s 65536 build/bpos.img      # pad до LBA 128
 cat build/fs.bin >> build/bpos.img
 ```
 
-Раскладка диска: LBA 0 — бутсектор, LBA 1..62 — ядро (до 31 КБ, одна дорожка
-CHS), LBA 64 — суперблок BFS, 65..70 — директория, 71+ — данные.
-`build.sh` падает с ошибкой, если ядро перерастёт 62 сектора.
+Раскладка диска: LBA 0 — бутсектор, LBA 1..127 — ядро (до 63.5 КБ, загрузчик читает
+его одним вызовом INT 13h AH=42h), LBA 128 — суперблок BFS, 129..134 — директория,
+135+ — данные; вся FS — 2048 секторов (1 МБ), образ ~1.06 МБ.
+`build.sh` печатает размер ядра и падает с ошибкой, если оно перерастёт 127 секторов.
+`tools/mkfs.py fsroot out.bin [total_sectors]` — размер FS можно задать (для тестов).
 
 ## Запуск
 
@@ -108,7 +110,7 @@ QEMU:
 ## Дорожная карта
 
 - [x] Boot sector: вывод строки через BIOS
-- [x] Загрузка ядра с диска (int 13h)
+- [x] Загрузка ядра с диска (int 13h, с v1.2 — по LBA, AH=42h)
 - [x] Переход в защищённый режим (GDT, A20, 32 бита)
 - [x] Вывод текста напрямую в видеопамять VGA
 - [x] Ядро на C (zig cc, freestanding)
@@ -118,13 +120,14 @@ QEMU:
 - [x] Менеджер памяти (bitmap-страницы, kmalloc/kfree, mem/memtest)
 - [x] Драйвер диска (ATA PIO) + файловая система BFS (ls/cat)
 - [x] Запись на диск (touch/write/rm, переживает reboot)
+- [x] BFS: размер в суперблоке, first-fit вместо дописывания в конец, `df`, `disk full`
 - [x] Таймер PIT (IRQ0, 100 Гц), команды uptime и sleep
 - [x] Длинный режим (x86_64): трамплин в ядре, paging, 64-битные IDT/стабы
 - [x] Графическая оболочка: BGA 800x600, мышь PS/2, окна, терминал, файлы
 
 ## Режимы CPU при загрузке
 
-1. BIOS → `boot.asm` (16 бит): читает ядро через int 13h, включает A20, GDT, PE.
+1. BIOS → `boot.asm` (16 бит): читает ядро через int 13h AH=42h, включает A20, GDT, PE.
 2. `kernel_entry.asm` (32 бита): `.bss`, CPUID, таблицы страниц, PAE + EFER.LME + PG,
    GDT64, `jmp 0x08:long_entry`.
 3. `long_entry` (64 бита): сегменты, `rsp = 0x90000`, `kmain()`.

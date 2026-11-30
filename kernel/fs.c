@@ -1,12 +1,14 @@
 // ============================================
 // BpOS — файловая система BFS (BpFS), read-write
 // Раскладка в образе (bpos.img):
-//   LBA 64: суперблок  [magic u32, num_slots u32]
-//   LBA 65..70: директория, 64 записи по 48 байт
-//   LBA 71+:  данные файлов, по секторам выровнены
-// Запись: данные всегда дописываются в конец FS
-// (старые секторы осиротевшие — toy FS, GC не делаем),
-// директория и суперблок сохраняются на диск.
+//   LBA 128: суперблок [magic u32, num_slots u32, total_sectors u32]
+//   LBA 129..134: директория, 64 записи по 48 байт
+//   LBA 135+: данные файлов, по секторам выровнены
+// Каждый файл занимает непрерывный участок секторов. Место для
+// новых данных ищется first-fit в промежутках между файлами
+// (fs_alloc), поэтому после rm и перезаписи секторы сразу
+// переиспользуются, а размер FS (total_sectors) не превышается.
+// Директория и суперблок сохраняются на диск после изменений.
 // Образ FS собирается tools/mkfs.py из каталога fsroot/.
 // ============================================
 
@@ -16,11 +18,13 @@
 #include "vga.h"
 #include "util.h"
 
-#define FS_SUPER_LBA 64
-#define FS_DIR_LBA   65
+#define FS_SUPER_LBA 128
+#define FS_DIR_LBA   (FS_SUPER_LBA + 1)
 #define FS_DIR_SECTORS 6
-#define FS_DATA_LBA  71
+#define FS_DATA_LBA  (FS_DIR_LBA + FS_DIR_SECTORS)
 #define FS_MAX_FILES 64
+#define FS_MAX_FILE_SECTORS 255     // ata_*_sectors принимает u8 count
+#define FS_LEGACY_FREE 64           // старый образ без total_sectors: запас за последним файлом
 #define FS_MAGIC     0x42465331     // "BFS1"
 
 struct fs_entry {
@@ -33,6 +37,24 @@ struct fs_entry {
 
 static struct fs_entry dir[FS_MAX_FILES];
 static int fs_num = -1;             // число слотов; слот свободен, если name[0]==0
+static u32 fs_total = 0;            // размер FS в секторах, начиная с суперблока
+
+static u32 sectors_of(const struct fs_entry* e) {
+    return (e->size + 511) / 512;
+}
+
+// --- первый LBA за последним файлом ---
+static u32 fs_end_lba(void) {
+    u32 end = FS_DATA_LBA;
+    for (int i = 0; i < fs_num; i++) {
+        if (!dir[i].name[0] || dir[i].size == 0)
+            continue;
+        u32 e = dir[i].lba + sectors_of(&dir[i]);
+        if (e > end)
+            end = e;
+    }
+    return end;
+}
 
 int fs_init(void) {
     static u16 sb[256];             // выровнена на 2 байта для insw
@@ -46,6 +68,9 @@ int fs_init(void) {
         return -3;
     if (ata_read_sectors(FS_DIR_LBA, FS_DIR_SECTORS, dir) != 0)
         return -1;
+    fs_total = *(u32*)(sb + 4);
+    if (fs_total <= 1 + FS_DIR_SECTORS)     // старый суперблок без размера
+        fs_total = fs_end_lba() - FS_SUPER_LBA + FS_LEGACY_FREE;
     return 0;
 }
 
@@ -56,22 +81,37 @@ static int fs_persist(void) {
         sb[i] = 0;
     *(u32*)sb = FS_MAGIC;
     *(u32*)(sb + 2) = (u32)fs_num;
+    *(u32*)(sb + 4) = fs_total;
     if (ata_write_sectors(FS_SUPER_LBA, 1, sb) != 0)
         return -1;
     return ata_write_sectors(FS_DIR_LBA, FS_DIR_SECTORS, dir);
 }
 
-// --- первый LBA за последним файлом (куда дописывать) ---
-static u32 fs_end_lba(void) {
-    u32 end = FS_DATA_LBA;
-    for (int i = 0; i < fs_num; i++) {
-        if (!dir[i].name[0])
-            continue;
-        u32 e = dir[i].lba + (dir[i].size + 511) / 512;
-        if (e > end)
-            end = e;
+// --- найти место под count секторов (first-fit) ---
+// skip — файл, чьи старые секторы можно занять (перезапись).
+// Кандидат стартует с начала области данных и сдвигается за конец
+// каждого файла, с которым пересекается, пока пересечений не останется:
+// так находится самый низкий свободный промежуток нужного размера.
+// Возвращает 0, если места нет.
+static u32 fs_alloc(u32 count, const struct fs_entry* skip) {
+    u32 cand = FS_DATA_LBA;
+    int moved = 1;
+    while (moved) {
+        moved = 0;
+        for (int i = 0; i < fs_num; i++) {
+            const struct fs_entry* e = &dir[i];
+            if (e == skip || !e->name[0] || e->size == 0)
+                continue;
+            u32 s = e->lba, end = e->lba + sectors_of(e);
+            if (cand < end && s < cand + count) {
+                cand = end;
+                moved = 1;
+            }
+        }
     }
-    return end;
+    if (cand + count > FS_SUPER_LBA + fs_total)
+        return 0;
+    return cand;
 }
 
 static struct fs_entry* fs_find(const char* name) {
@@ -164,7 +204,7 @@ int fs_create(const char* name) {
         e->name[i] = 0;
     for (int i = 0; i < len; i++)
         e->name[i] = name[i];
-    e->lba  = fs_end_lba();
+    e->lba  = 0;                        // пустой файл секторов не занимает
     e->size = 0;
     return fs_persist();
 }
@@ -191,7 +231,23 @@ void fs_write(const char* name, const char* text) {
     u32 len = 0;
     while (text[len])
         len++;
+    u32 sectors = (len + 511) / 512;
+    if (sectors == 0)
+        sectors = 1;
+    if (sectors > FS_MAX_FILE_SECTORS) {
+        vga_print("file too large\n", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
+        return;
+    }
+
+    // место ищем среди свободных промежутков; старые секторы
+    // самого файла тоже считаются свободными. Проверяем до
+    // создания записи, чтобы при нехватке места не остался пустой файл.
     struct fs_entry* e = fs_find(name);
+    u32 lba = fs_alloc(sectors, e);
+    if (!lba) {
+        vga_print("disk full\n", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
+        return;
+    }
     if (!e) {
         if (fs_create(name) != 0) {
             vga_print("cannot create file\n", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
@@ -199,11 +255,6 @@ void fs_write(const char* name, const char* text) {
         }
         e = fs_find(name);
     }
-
-    u32 sectors = (len + 511) / 512;
-    if (sectors == 0)
-        sectors = 1;
-    u32 lba = fs_end_lba();             // данные дописываем в конец FS
 
     char* buf = (char*)kmalloc(sectors * 512);
     if (!buf) {
@@ -233,7 +284,8 @@ void fs_write(const char* name, const char* text) {
     vga_put_char('\n', attr);
 }
 
-// удалить файл (данные не затираем — осиротевшие секторы)
+// удалить файл: запись в директории освобождается, его секторы
+// становятся свободным промежутком для fs_alloc (данные не затираем)
 void fs_rm(const char* name) {
     u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
     struct fs_entry* e = fs_find(name);
@@ -248,5 +300,51 @@ void fs_rm(const char* name) {
     fs_persist();
     vga_print("removed: ", attr);
     vga_print(name, vga_attr(VGA_YELLOW, VGA_BLACK));
+    vga_put_char('\n', attr);
+}
+
+// статистика: занято/свободно секторов, крупнейший свободный промежуток
+void fs_df(void) {
+    u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
+    u8 num = vga_attr(VGA_YELLOW, VGA_BLACK);
+    if (fs_num < 0) {
+        vga_print("fs not mounted\n", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
+        return;
+    }
+    u32 data_total = fs_total - 1 - FS_DIR_SECTORS;
+    u32 used = 0;
+    int files = 0;
+    for (int i = 0; i < fs_num; i++)
+        if (dir[i].name[0]) {
+            files++;
+            used += sectors_of(&dir[i]);
+        }
+    // крупнейший промежуток: самый большой count, для которого fs_alloc находит место
+    u32 lo = 0, hi = data_total;
+    while (lo < hi) {
+        u32 mid = (lo + hi + 1) / 2;
+        if (fs_alloc(mid, (void*)0))
+            lo = mid;
+        else
+            hi = mid - 1;
+    }
+    vga_print("BFS: ", attr);
+    vga_print_dec(files, num);
+    vga_print(" files (max ", attr);
+    vga_print_dec(FS_MAX_FILES, attr);
+    vga_print("), sectors used ", attr);
+    vga_print_dec(used, num);
+    vga_print(" of ", attr);
+    vga_print_dec(data_total, num);
+    vga_print(", free ", attr);
+    vga_print_dec(data_total - used, num);
+    vga_print(" (", attr);
+    vga_print_dec((data_total - used) / 2, num);
+    vga_print(" KB)\nlargest free extent: ", attr);
+    vga_print_dec(lo, num);
+    vga_print(" sectors, data LBA ", attr);
+    vga_print_dec(FS_DATA_LBA, attr);
+    vga_print("..", attr);
+    vga_print_dec(FS_SUPER_LBA + fs_total - 1, attr);
     vga_put_char('\n', attr);
 }
