@@ -1,8 +1,17 @@
 #ifndef BPOS_SHELL_H
 #define BPOS_SHELL_H
 
+#include "types.h"
+
 void shell_init(void);
 void shell_on_char(char c);
+
+// клавиша от консоли: шеллу или процессу переднего плана (Ctrl+C его убивает)
+void console_key(u8 c);
+int  console_read(u8* dst, u32 len);    // забрать до len байт ввода (0 — пусто)
+int  console_input_pending(void);
+int  shell_is_foreground(int pid);
+void shell_foreground_exited(void);     // из task_reap: вернуть приглашение
 
 // вывод фоновых процессов идёт поверх приглашения шелла:
 // shell_output_interrupted() отмечает это, shell_poll() (цикл задачи 0)

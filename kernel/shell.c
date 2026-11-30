@@ -13,6 +13,8 @@
 #include "pit.h"
 #include "gui.h"
 #include "task.h"
+#include "shell.h"
+#include "keys.h"
 
 #define LINE_MAX 128
 
@@ -72,18 +74,85 @@ static void cmd_sleep(const char* arg) {
     pit_sleep_ms(n * 1000);
 }
 
-int proc_spawn(const char* name);       // elf.c
+int proc_spawn(const char* name, int argc, char** argv);    // elf.c
 
-static void cmd_run(const char* name) {
+// --- процесс переднего плана и ввод консоли ---
+// Пока программа запущена без '&', шелл молчит: клавиши копятся в
+// input[] и отдаются ей через read(0, ...), Ctrl+C её убивает.
+
+#define INPUT_SIZE 256
+#define MAX_ARGS 8
+
+static int fg_pid = 0;
+static u8 input[INPUT_SIZE];
+static u32 in_head = 0, in_tail = 0;
+
+int shell_is_foreground(int pid) {
+    return pid != 0 && pid == fg_pid;
+}
+
+// забрать до len байт ввода. Ctrl+D — «конец ввода»: читаем до него,
+// а если он первый, съедаем его и возвращаем 0 (EOF)
+int console_read(u8* dst, u32 len) {
+    u32 n = 0;
+    while (n < len && in_tail != in_head) {
+        u8 c = input[in_tail % INPUT_SIZE];
+        if (c == KEY_CTRL('D')) {
+            if (n == 0)
+                in_tail++;
+            break;
+        }
+        dst[n++] = c;
+        in_tail++;
+    }
+    return (int)n;
+}
+
+int console_input_pending(void) {
+    return in_tail != in_head;
+}
+
+static void cmd_run(char* args) {
     u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
     u8 err = vga_attr(VGA_LIGHT_RED, VGA_BLACK);
-    int pid = proc_spawn(name);
-    if (pid >= 0) {
+
+    // разбить строку на слова; '&' в конце — фоновый запуск
+    char* argv[MAX_ARGS + 1];
+    int argc = 0, background = 0;
+    while (*args) {
+        while (*args == ' ')
+            *args++ = 0;
+        if (!*args)
+            break;
+        if (argc == MAX_ARGS) {
+            vga_print("run: too many arguments (max 8)\n", err);
+            return;
+        }
+        argv[argc++] = args;
+        while (*args && *args != ' ')
+            args++;
+    }
+    if (argc > 0 && str_eq(argv[argc - 1], "&")) {
+        background = 1;
+        argc--;
+    }
+    if (argc == 0) {
+        vga_print("usage: run <program> [args...] [&]\n", attr);
+        return;
+    }
+    argv[argc] = 0;
+    const char* name = argv[0];
+
+    int pid = proc_spawn(name, argc, argv);
+    if (pid >= 0 && !background) {
+        fg_pid = pid;                   // приглашение вернётся, когда процесс завершится
+        in_head = in_tail = 0;
+    } else if (pid >= 0) {
         vga_print("started pid ", attr);
         vga_print_dec((u32)pid, vga_attr(VGA_YELLOW, VGA_BLACK));
         vga_print(" (", attr);
         vga_print(name, attr);
-        vga_print(")\n", attr);
+        vga_print(") in background\n", attr);
     } else if (pid == -1) {
         vga_print("run: no such file: ", err);
         vga_print(name, attr);
@@ -136,7 +205,7 @@ static void cmd_help(void) {
     vga_print("  rm ...   ", cmd_attr); vga_print("- remove file\n", attr);
     vga_print("  uptime   ", cmd_attr); vga_print("- time since boot (PIT)\n", attr);
     vga_print("  sleep N  ", cmd_attr); vga_print("- wait N seconds\n", attr);
-    vga_print("  run P    ", cmd_attr); vga_print("- start program P from disk (ELF)\n", attr);
+    vga_print("  run P .. ", cmd_attr); vga_print("- run program P with args; & = background\n", attr);
     vga_print("  ps       ", cmd_attr); vga_print("- list processes\n", attr);
     vga_print("  kill N   ", cmd_attr); vga_print("- terminate process N\n", attr);
     vga_print("  gui      ", cmd_attr); vga_print("- graphical shell (QEMU/Bochs BGA)\n", attr);
@@ -195,7 +264,7 @@ static void shell_execute(char* cmd) {
             fs_write(args, args + i + 1);
         }
     } else if (str_eq(cmd, "run")) {
-        vga_print("usage: run <program>   (e.g. run HELLO.ELF)\n", attr);
+        vga_print("usage: run <program> [args...] [&]   (e.g. run CAT.ELF README.TXT)\n", attr);
     } else if (str_starts(cmd, "run ")) {
         cmd_run(cmd + 4);
     } else if (str_eq(cmd, "ps")) {
@@ -222,7 +291,7 @@ static void shell_execute(char* cmd) {
     } else if (str_starts(cmd, "sleep ")) {
         cmd_sleep(cmd + 6);
     } else if (str_eq(cmd, "version")) {
-        vga_print("BpOS v2.0 - processes, ring 3, programs\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
+        vga_print("BpOS v2.1 - programs: input, files, heap, ANSI\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
         vga_print("kernel: x86_64, ring 0/3, preemptive scheduler, int 0x80, ELF, BGA\n", attr);
     } else if (str_eq(cmd, "reboot")) {
         vga_print("rebooting...\n", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
@@ -246,7 +315,38 @@ void shell_init(void) {
     prompt();
 }
 
-// вызывается из обработчика клавиатуры (IRQ1)
+// клавиша от консоли (главный цикл kmain или окно «Терминал» в GUI)
+void console_key(u8 c) {
+    u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
+    if (fg_pid) {
+        if (c == KEY_CTRL('C')) {
+            vga_print("^C\n", attr);
+            task_kill(fg_pid);          // task_reap уберёт и вернёт приглашение
+            return;
+        }
+        if (in_head - in_tail < INPUT_SIZE)
+            input[in_head++ % INPUT_SIZE] = c;
+        task_wake_input();
+        return;
+    }
+    if (c == KEY_CTRL('C')) {           // без программы: бросить набранную строку
+        vga_print("^C\n", attr);
+        line_len = 0;
+        prompt();
+        return;
+    }
+    if (c == '\n' || c == '\b' || (c >= 32 && c < 127))
+        shell_on_char((char)c);         // стрелки и прочие коды шеллу не нужны
+}
+
+void shell_foreground_exited(void) {
+    fg_pid = 0;
+    in_head = in_tail = 0;
+    vga_ansi_reset();                   // программа могла оставить цвет/скрытый курсор
+    console_newline_if_needed();
+    shell_output_interrupted();         // shell_poll выведет приглашение
+}
+
 void shell_on_char(char c) {
     u8 attr = vga_attr(input_attr, VGA_BLACK);
 
@@ -255,7 +355,8 @@ void shell_on_char(char c) {
         line[line_len] = 0;
         shell_execute(line);
         line_len = 0;
-        prompt();
+        if (!fg_pid)
+            prompt();
     } else if (c == '\b') {
         if (line_len > 0) {
             line_len--;
@@ -291,7 +392,7 @@ void console_newline_if_needed(void) {
 
 // когда процесс допечатал строку — вывести приглашение и набранное заново
 void shell_poll(void) {
-    if (!need_prompt)
+    if (!need_prompt || fg_pid)
         return;
     int r, c;
     vga_cursor(&r, &c);

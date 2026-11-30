@@ -13,7 +13,7 @@ enum {
 struct event {
     u8  type;
     u8  buttons;    // бит 0 — левая, бит 1 — правая, бит 2 — средняя
-    char key;
+    u8   key;      // код клавиши, см. keys.h
     short dx, dy;
 };
 

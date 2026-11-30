@@ -31,7 +31,7 @@ void kmain(void) {
     vga_clear(vga_attr(VGA_LIGHT_GRAY, VGA_BLACK));
 
     vga_print("========================================\n", vga_attr(VGA_DARK_GRAY, VGA_BLACK));
-    vga_print(" BpOS v2.0 - processes, ring 3, programs\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
+    vga_print(" BpOS v2.1 - programs: input, files, heap, ANSI\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
     vga_print("========================================\n\n", vga_attr(VGA_DARK_GRAY, VGA_BLACK));
 
     step("GDT with ring 3 segments + TSS... ");
@@ -85,7 +85,7 @@ void kmain(void) {
             if (gui_active())
                 gui_handle_event(&e);
             else if (e.type == EV_KEY)
-                shell_on_char(e.key);
+                console_key(e.key);
         }
         task_reap();                    // освободить завершившиеся процессы
         shell_poll();                   // вернуть приглашение после вывода процессов

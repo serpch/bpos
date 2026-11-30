@@ -14,15 +14,40 @@
 
 static u16 shadow[VGA_COLS * VGA_ROWS];
 static u8 cursor_row = 0;
-static u8 cursor_col = 0;
+static u8 cursor_col = 0;               // 80 = «отложенный перенос»: следующий символ — с новой строки
 static u8 default_attr = 0;
 static int gui_mode = 0;
+static int cursor_visible = 1;
 static volatile u32 version = 0;
+
+// --- ANSI escape-последовательности (подмножество, для программ) ---
+//   ESC[2J очистить экран, ESC[H / ESC[r;cH курсор, ESC[K стереть до конца строки,
+//   ESC[nA/B/C/D сдвиг курсора, ESC[0m сброс цвета, ESC[1m яркий, ESC[3Xm/ESC[4Xm
+//   цвет текста/фона, ESC[?25l / ESC[?25h спрятать/показать курсор.
+enum { ANSI_NONE, ANSI_ESC, ANSI_CSI };
+static int ansi_state = ANSI_NONE;
+static int ansi_params[4];
+static int ansi_nparams = 0;
+static int ansi_private = 0;            // встретился '?'
+static int ansi_color = 0;              // программа задала свой цвет
+static u8  ansi_fg = 7, ansi_bg = 0, ansi_bold = 0;
+
+static const u8 ansi_to_vga[8] = { 0, 4, 2, 6, 1, 5, 3, 7 };    // ANSI -> индекс палитры VGA
 
 static void put_cell(int i, u16 v) {
     shadow[i] = v;
     if (!gui_mode)
         VGA_ADDR[i] = v;
+}
+
+// аппаратный курсор VGA (CRTC 0x0E/0x0F — позиция, 0x0A бит 5 — спрятать)
+static void hw_cursor_update(void) {
+    if (gui_mode)
+        return;
+    u16 pos = (u16)(cursor_row * VGA_COLS + (cursor_col < VGA_COLS ? cursor_col : VGA_COLS - 1));
+    outb(0x3D4, 0x0F); outb(0x3D5, (u8)(pos & 0xFF));
+    outb(0x3D4, 0x0E); outb(0x3D5, (u8)(pos >> 8));
+    outb(0x3D4, 0x0A); outb(0x3D5, cursor_visible ? 0x0D : 0x20);
 }
 
 static void redraw_all(void) {
@@ -42,6 +67,7 @@ void vga_clear(u8 attr) {
     cursor_col = 0;
     default_attr = attr;
     version++;
+    hw_cursor_update();
 }
 
 static void scroll_if_needed(void) {
@@ -57,20 +83,161 @@ static void scroll_if_needed(void) {
     cursor_row = VGA_ROWS - 1;
 }
 
+static u8 effective_attr(u8 attr) {
+    if (!ansi_color)
+        return attr;
+    return (u8)((ansi_to_vga[ansi_fg] | (ansi_bold ? 8 : 0)) | (ansi_to_vga[ansi_bg] << 4));
+}
+
+static void erase(int from, int to, u8 attr) {         // [from, to) в ячейках
+    u16 cell = ((u16)attr << 8) | ' ';
+    for (int i = from; i < to; i++)
+        put_cell(i, cell);
+}
+
+static int param(int i, int def) {
+    return (i < ansi_nparams && ansi_params[i] > 0) ? ansi_params[i] : def;
+}
+
+static void ansi_sgr(void) {
+    if (ansi_nparams == 0) {
+        ansi_params[0] = 0;
+        ansi_nparams = 1;
+    }
+    for (int i = 0; i < ansi_nparams; i++) {
+        int p = ansi_params[i];
+        if (p == 0) {
+            ansi_color = 0; ansi_fg = 7; ansi_bg = 0; ansi_bold = 0;
+        } else if (p == 1) {
+            ansi_color = 1; ansi_bold = 1;
+        } else if (p >= 30 && p <= 37) {
+            ansi_color = 1; ansi_fg = (u8)(p - 30);
+        } else if (p >= 40 && p <= 47) {
+            ansi_color = 1; ansi_bg = (u8)(p - 40);
+        }
+    }
+}
+
+static void ansi_command(char cmd, u8 attr) {
+    int row = cursor_row, col = cursor_col < VGA_COLS ? cursor_col : VGA_COLS - 1;
+    u8 a = effective_attr(attr);
+    switch (cmd) {
+    case 'H': case 'f':
+        row = param(0, 1) - 1;
+        col = param(1, 1) - 1;
+        break;
+    case 'A': row -= param(0, 1); break;
+    case 'B': row += param(0, 1); break;
+    case 'C': col += param(0, 1); break;
+    case 'D': col -= param(0, 1); break;
+    case 'J':
+        if (param(0, 0) == 2)
+            erase(0, VGA_COLS * VGA_ROWS, a);
+        else                                            // от курсора до конца экрана
+            erase(row * VGA_COLS + col, VGA_COLS * VGA_ROWS, a);
+        break;
+    case 'K':
+        erase(row * VGA_COLS + col, (row + 1) * VGA_COLS, a);
+        break;
+    case 'm':
+        ansi_sgr();
+        break;
+    case 'h': case 'l':
+        if (ansi_private && param(0, 0) == 25)
+            cursor_visible = (cmd == 'h');
+        break;
+    }
+    if (row < 0) row = 0;
+    if (row >= VGA_ROWS) row = VGA_ROWS - 1;
+    if (col < 0) col = 0;
+    if (col >= VGA_COLS) col = VGA_COLS - 1;
+    cursor_row = (u8)row;
+    cursor_col = (u8)col;
+}
+
+// возвращает 1, если символ съеден escape-последовательностью
+static int ansi_feed(char c, u8 attr) {
+    if (ansi_state == ANSI_NONE) {
+        if (c != 27)
+            return 0;
+        ansi_state = ANSI_ESC;
+        return 1;
+    }
+    if (ansi_state == ANSI_ESC) {
+        if (c == '[') {
+            ansi_state = ANSI_CSI;
+            ansi_nparams = 0;
+            ansi_private = 0;
+            for (int i = 0; i < 4; i++)
+                ansi_params[i] = 0;
+        } else {
+            ansi_state = ANSI_NONE;                     // неподдерживаемое — пропускаем
+        }
+        return 1;
+    }
+    // ANSI_CSI: параметры через ';', затем буква-команда
+    if (c == '?') {
+        ansi_private = 1;
+    } else if (c >= '0' && c <= '9') {
+        if (ansi_nparams == 0)
+            ansi_nparams = 1;
+        int* p = &ansi_params[ansi_nparams - 1];
+        if (*p < 1000)
+            *p = *p * 10 + (c - '0');
+    } else if (c == ';') {
+        if (ansi_nparams == 0)
+            ansi_nparams = 1;
+        if (ansi_nparams < 4)
+            ansi_nparams++;
+    } else {
+        ansi_command(c, attr);
+        ansi_state = ANSI_NONE;
+    }
+    return 1;
+}
+
+void vga_ansi_reset(void) {
+    ansi_state = ANSI_NONE;
+    ansi_color = 0;
+    ansi_fg = 7; ansi_bg = 0; ansi_bold = 0;
+    cursor_visible = 1;
+    hw_cursor_update();
+}
+
+int vga_cursor_visible(void) {
+    return cursor_visible;
+}
+
 void vga_put_char(char c, u8 attr) {
     version++;
+    if (ansi_feed(c, attr)) {
+        hw_cursor_update();
+        return;
+    }
     if (c == '\n') {
         cursor_col = 0;
         cursor_row++;
         scroll_if_needed();
-        return;
-    }
-    put_cell(cursor_row * VGA_COLS + cursor_col, ((u16)attr << 8) | (u8)c);
-    if (++cursor_col >= VGA_COLS) {
+    } else if (c == '\r') {
         cursor_col = 0;
-        cursor_row++;
-        scroll_if_needed();
+    } else if (c == '\b') {
+        if (cursor_col > 0)
+            cursor_col--;
+    } else if (c == '\t') {
+        do
+            vga_put_char(' ', attr);
+        while (cursor_col % 8 && cursor_col < VGA_COLS);
+        return;
+    } else {
+        if (cursor_col >= VGA_COLS) {                   // отложенный перенос
+            cursor_col = 0;
+            cursor_row++;
+            scroll_if_needed();
+        }
+        put_cell(cursor_row * VGA_COLS + cursor_col, ((u16)effective_attr(attr) << 8) | (u8)c);
+        cursor_col++;                                   // 80 — перенос при следующем символе
     }
+    hw_cursor_update();
 }
 
 void vga_print(const char* s, u8 attr) {
@@ -107,6 +274,7 @@ void vga_backspace(void) {
     cursor_col--;
     put_cell(cursor_row * VGA_COLS + cursor_col, ((u16)default_attr << 8) | ' ');
     version++;
+    hw_cursor_update();
 }
 
 // --- возврат в текстовый режим 03h после графики ---
@@ -174,6 +342,7 @@ void vga_set_gui(int on) {
     if (!on) {
         reset_text_mode();
         redraw_all();               // вернулись в текст: показать накопленное
+        hw_cursor_update();
     }
 }
 

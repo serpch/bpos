@@ -6,10 +6,14 @@
 
 #define MAX_TASKS 16
 
-enum { T_FREE = 0, T_READY, T_RUNNING, T_SLEEPING, T_ZOMBIE };
+enum { T_FREE = 0, T_READY, T_RUNNING, T_SLEEPING, T_ZOMBIE, T_WAIT_INPUT };
+
+#define HEAP_LIMIT (4ull * 1024 * 1024)  // куча процесса (sbrk) — до 4 МБ
 
 void task_init(void);                   // текущий поток kmain() становится pid 0
-int  task_spawn_user(const char* name, u64 cr3, u64 entry, u64 user_rsp);   // pid или -1
+// pid или -1; arg0/arg1 попадут в rdi/rsi (argc, argv), brk — начало кучи
+int  task_spawn_user(const char* name, u64 cr3, u64 entry, u64 user_rsp,
+                     u64 arg0, u64 arg1, u64 brk);
 
 // вызываются из int_dispatch / syscall_dispatch, возвращают кадр для iretq
 u64  sched_tick(struct frame* f);       // IRQ0: учёт тиков, вытеснение
@@ -17,6 +21,10 @@ u64  task_yield(struct frame* f);
 u64  task_sleep(struct frame* f, u32 ms);
 u64  task_exit(struct frame* f, int code);
 u64  task_fault(struct frame* f, const char* what, u64 addr);   // исключение в ring 3
+u64  task_wait_input(struct frame* f);  // уснуть до ввода и повторить вызов
+void task_wake_input(void);             // пришёл ввод с консоли
+u64  task_sbrk(long incr);              // старый brk или (u64)-1
+int  task_current_slot(void);           // индекс в таблице задач (для fd)
 
 // для задачи 0 (шелл, главный цикл)
 void cpu_idle(void);                    // hlt с разрешённым вытеснением задачи 0

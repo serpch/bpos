@@ -2,7 +2,12 @@
 // BpOS — мини-библиотека программ пользователя
 // ============================================
 
+#include <stdarg.h>
 #include "libbp.h"
+
+// --- системные вызовы ---
+// int 0x80 обязательно 2-байтовой инструкцией: ядро перезапускает
+// ждущий read, перематывая rip на 2 байта назад.
 
 static u64 syscall3(u64 n, u64 a, u64 b, u64 c) {
     u64 ret;
@@ -18,8 +23,32 @@ void exit(int code) {
     for (;;) {}
 }
 
-long write(const char* buf, u64 len) {
-    return (long)syscall3(SYS_WRITE, (u64)buf, len, 0);
+long write(int fd, const void* buf, u64 len) {
+    return (long)syscall3(SYS_WRITE, (u64)fd, (u64)buf, len);
+}
+
+long read(int fd, void* buf, u64 len) {
+    return (long)syscall3(SYS_READ, (u64)fd, (u64)buf, len);
+}
+
+int open(const char* name, int flags) {
+    return (int)syscall3(SYS_OPEN, (u64)name, (u64)flags, 0);
+}
+
+int close(int fd) {
+    return (int)syscall3(SYS_CLOSE, (u64)fd, 0, 0);
+}
+
+int unlink(const char* name) {
+    return (int)syscall3(SYS_UNLINK, (u64)name, 0, 0);
+}
+
+int readdir(int i, char name[32], u32* size) {
+    return (int)syscall3(SYS_READDIR, (u64)i, (u64)name, (u64)size);
+}
+
+void* sbrk(long incr) {
+    return (void*)syscall3(SYS_SBRK, (u64)incr, 0, 0);
 }
 
 void yield(void) {
@@ -38,20 +67,339 @@ u64 uptime_ticks(void) {
     return syscall3(SYS_UPTIME, 0, 0, 0);
 }
 
-void print(const char* s) {
+// --- строки и память ---
+
+u64 strlen(const char* s) {
     u64 n = 0;
     while (s[n])
         n++;
-    write(s, n);
+    return n;
+}
+
+int strcmp(const char* a, const char* b) {
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
+    return (u8)*a - (u8)*b;
+}
+
+char* strcpy(char* d, const char* s) {
+    char* r = d;
+    while ((*d++ = *s++)) {}
+    return r;
+}
+
+void* memcpy(void* d, const void* s, u64 n) {
+    u8* dd = (u8*)d;
+    const u8* ss = (const u8*)s;
+    for (u64 i = 0; i < n; i++)
+        dd[i] = ss[i];
+    return d;
+}
+
+void* memmove(void* d, const void* s, u64 n) {
+    u8* dd = (u8*)d;
+    const u8* ss = (const u8*)s;
+    if (dd < ss) {
+        for (u64 i = 0; i < n; i++)
+            dd[i] = ss[i];
+    } else {
+        for (u64 i = n; i > 0; i--)
+            dd[i - 1] = ss[i - 1];
+    }
+    return d;
+}
+
+void* memset(void* d, int c, u64 n) {
+    u8* dd = (u8*)d;
+    for (u64 i = 0; i < n; i++)
+        dd[i] = (u8)c;
+    return d;
+}
+
+int atoi(const char* s) {
+    int sign = 1, v = 0;
+    if (*s == '-') {
+        sign = -1;
+        s++;
+    }
+    while (*s >= '0' && *s <= '9')
+        v = v * 10 + (*s++ - '0');
+    return sign * v;
+}
+
+// --- куча: список свободных блоков (как в K&R) поверх sbrk ---
+// Блок = заголовок 16 байт + данные кратно 16. Свободные блоки
+// упорядочены по адресу, соседние склеиваются при free.
+
+typedef struct block {
+    struct block* next;
+    u64 units;                          // размер в 16-байтовых единицах, вместе с заголовком
+} block;
+
+static block base;
+static block* freep = 0;
+
+static block* morecore(u64 units) {
+    if (units < 256)
+        units = 256;                    // не меньше 4 КБ за раз
+    void* p = sbrk((long)(units * sizeof(block)));
+    if (p == (void*)-1)
+        return 0;
+    block* b = (block*)p;
+    b->units = units;
+    free((void*)(b + 1));
+    return freep;
+}
+
+void* malloc(u64 n) {
+    if (n == 0)
+        return 0;
+    u64 units = (n + sizeof(block) - 1) / sizeof(block) + 1;
+    if (!freep) {
+        base.next = freep = &base;
+        base.units = 0;
+    }
+    block* prev = freep;
+    for (block* b = prev->next;; prev = b, b = b->next) {
+        if (b->units >= units) {
+            if (b->units == units) {
+                prev->next = b->next;
+            } else {                    // отрезаем хвост
+                b->units -= units;
+                b += b->units;
+                b->units = units;
+            }
+            freep = prev;
+            return (void*)(b + 1);
+        }
+        if (b == freep && !(b = morecore(units)))
+            return 0;
+    }
+}
+
+void free(void* p) {
+    if (!p)
+        return;
+    block* b = (block*)p - 1;
+    block* q = freep;
+    for (; !(b > q && b < q->next); q = q->next)
+        if (q >= q->next && (b > q || b < q->next))
+            break;                      // b на краю списка
+    if (b + b->units == q->next) {      // склеить с правым соседом
+        b->units += q->next->units;
+        b->next = q->next->next;
+    } else {
+        b->next = q->next;
+    }
+    if (q + q->units == b) {            // склеить с левым соседом
+        q->units += b->units;
+        q->next = b->next;
+    } else {
+        q->next = b;
+    }
+    freep = q;
+}
+
+void* realloc(void* p, u64 n) {
+    if (!p)
+        return malloc(n);
+    if (n == 0) {
+        free(p);
+        return 0;
+    }
+    block* b = (block*)p - 1;
+    u64 have = (b->units - 1) * sizeof(block);
+    if (have >= n)
+        return p;
+    void* q = malloc(n);
+    if (!q)
+        return 0;
+    memcpy(q, p, have);
+    free(p);
+    return q;
+}
+
+// --- вывод ---
+
+void print(const char* s) {
+    write(STDOUT, s, strlen(s));
 }
 
 void print_num(u64 v) {
-    char buf[21];
-    int i = 20;
-    buf[i] = 0;
-    do {
-        buf[--i] = (char)('0' + v % 10);
-        v /= 10;
-    } while (v);
-    print(&buf[i]);
+    printf("%u", (unsigned)v);
+}
+
+// printf пишет через буфер, чтобы не дёргать ядро на каждый символ
+static char outbuf[256];
+static int outlen = 0;
+
+static void out_flush(void) {
+    if (outlen) {
+        write(STDOUT, outbuf, (u64)outlen);
+        outlen = 0;
+    }
+}
+
+static void out_char(char c) {
+    if (outlen == (int)sizeof(outbuf))
+        out_flush();
+    outbuf[outlen++] = c;
+}
+
+static void out_padded(const char* s, int len, int width, int left, char pad) {
+    if (!left)
+        for (int i = len; i < width; i++)
+            out_char(pad);
+    for (int i = 0; i < len; i++)
+        out_char(s[i]);
+    if (left)
+        for (int i = len; i < width; i++)
+            out_char(' ');
+}
+
+int printf(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    for (; *fmt; fmt++) {
+        if (*fmt != '%') {
+            out_char(*fmt);
+            continue;
+        }
+        fmt++;
+        int left = 0, width = 0;
+        char pad = ' ';
+        if (*fmt == '-') {
+            left = 1;
+            fmt++;
+        }
+        if (*fmt == '0') {
+            pad = '0';
+            fmt++;
+        }
+        while (*fmt >= '0' && *fmt <= '9')
+            width = width * 10 + (*fmt++ - '0');
+        char tmp[24];
+        int n = 0;
+        switch (*fmt) {
+        case 's': {
+            const char* s = va_arg(ap, const char*);
+            if (!s)
+                s = "(null)";
+            out_padded(s, (int)strlen(s), width, left, ' ');
+            break;
+        }
+        case 'c':
+            tmp[0] = (char)va_arg(ap, int);
+            out_padded(tmp, 1, width, left, ' ');
+            break;
+        case 'd': case 'u': case 'x': {
+            u64 v;
+            int neg = 0;
+            if (*fmt == 'd') {
+                long sv = va_arg(ap, int);
+                if (sv < 0) {
+                    neg = 1;
+                    sv = -sv;
+                }
+                v = (u64)sv;
+            } else {
+                v = va_arg(ap, unsigned);
+            }
+            u64 basev = *fmt == 'x' ? 16 : 10;
+            char digits[24];
+            int k = 0;
+            do {
+                u64 d = v % basev;
+                digits[k++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
+                v /= basev;
+            } while (v);
+            if (neg)
+                tmp[n++] = '-';
+            while (k)
+                tmp[n++] = digits[--k];
+            out_padded(tmp, n, width, left, pad);
+            break;
+        }
+        case '%':
+            out_char('%');
+            break;
+        case 0:
+            fmt--;
+            break;
+        default:
+            out_char('%');
+            out_char(*fmt);
+        }
+    }
+    va_end(ap);
+    out_flush();
+    return 0;
+}
+
+// --- ввод ---
+
+int getkey(void) {
+    u8 c;
+    long n = read(STDIN, &c, 1);
+    return n == 1 ? c : -1;
+}
+
+int poll_key(void) {
+    u8 c;
+    long n = read(STDIN | READ_NONBLOCK, &c, 1);
+    return n == 1 ? c : -1;
+}
+
+long readline(char* buf, u64 max) {
+    u64 n = 0;
+    for (;;) {
+        int c = getkey();
+        if (c < 0) {
+            if (n == 0)
+                return -1;
+            break;
+        }
+        if (c == KEY_ENTER) {
+            print("\n");
+            break;
+        }
+        if (c == KEY_BACKSPACE) {
+            if (n > 0) {
+                n--;
+                print("\b \b");
+            }
+            continue;
+        }
+        if (c >= 32 && c < 127 && n + 1 < max) {
+            char ch = (char)c;
+            buf[n++] = ch;
+            write(STDOUT, &ch, 1);
+        }
+    }
+    buf[n] = 0;
+    return (long)n;
+}
+
+// --- экран (ANSI) ---
+
+void clear_screen(void) {
+    print("\x1b[0m\x1b[2J\x1b[H");
+}
+
+void goto_xy(int x, int y) {
+    printf("\x1b[%d;%dH", y + 1, x + 1);
+}
+
+void set_color(int fg, int bg, int bright) {
+    printf("\x1b[%s3%d;4%dm", bright ? "1;" : "0;", fg, bg);
+}
+
+void reset_color(void) {
+    print("\x1b[0m");
+}
+
+void show_cursor(int on) {
+    print(on ? "\x1b[?25h" : "\x1b[?25l");
 }

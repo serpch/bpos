@@ -99,7 +99,7 @@ static void draw_desktop(void) {
     gfx_fill(0, TOPBAR_H - 1, GFX_W, 1, RGB(70, 80, 100));
     gfx_text(10, 4, "BpOS", RGB(120, 220, 120), GFX_TRANSPARENT);
     gfx_text(11, 4, "BpOS", RGB(120, 220, 120), GFX_TRANSPARENT);    // «жирный»
-    gfx_text(54, 4, "v2.0 graphical shell", RGB(170, 175, 190), GFX_TRANSPARENT);
+    gfx_text(54, 4, "v2.1 graphical shell", RGB(170, 175, 190), GFX_TRANSPARENT);
 
     u32 s = pit_ticks() / PIT_FREQ;
     char clock[] = "up 00:00:00";
@@ -137,7 +137,7 @@ static void draw_terminal(int cx, int cy) {
                      palette[attr & 0x0F], palette[(attr >> 4) & 0x0F]);
         }
     // мигающий курсор-подчёркивание, только у активного окна
-    if (top_window() == WIN_TERM && (pit_ticks() / 50) % 2 == 0) {
+    if (top_window() == WIN_TERM && vga_cursor_visible() && (pit_ticks() / 50) % 2 == 0) {
         int r, c;
         vga_cursor(&r, &c);
         if (r < VGA_ROWS && c < VGA_COLS)
@@ -278,7 +278,7 @@ static void on_click(void) {
 void gui_handle_event(const struct event* e) {
     if (e->type == EV_KEY) {
         if (top_window() == WIN_TERM)
-            shell_on_char(e->key);
+            console_key(e->key);
     } else if (e->type == EV_MOUSE) {
         mx += e->dx;
         my += e->dy;

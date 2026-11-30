@@ -27,8 +27,10 @@ os/
 │   ├── gdt.c / gdt.h      # GDT с сегментами ring 3 и TSS (rsp0 — стек ядра задачи)
 │   ├── task.c / task.h    # задачи, round-robin планировщик по IRQ0, sleep/exit/kill/ps
 │   ├── vmm.c / vmm.h      # адресные пространства: свой PML4/PDPT, 1..2 ГБ — ring 3
-│   ├── syscall.c          # системные вызовы int 0x80: exit/write/yield/sleep/getpid/uptime
-│   ├── elf.c              # загрузчик ELF64 из BFS -> новый процесс (run)
+│   ├── syscall.c          # системные вызовы int 0x80 (12 штук, таблица ниже)
+│   ├── file.c / file.h    # дескрипторы файлов процессов: буфер ядра, запись на диск при close
+│   ├── keys.h             # коды клавиш: Ctrl+буква = 1..26, стрелки/Home/End/Del = 0x80+
+│   ├── elf.c              # загрузчик ELF64 из BFS -> новый процесс, argv на стеке, начало кучи
 │   ├── pit.c / pit.h      # таймер PIT (IRQ0, 100 Гц): счётчик тиков, pit_sleep_ms
 │   ├── keyboard.c         # IRQ1: скан-коды set 1 -> ASCII, Shift, событие EV_KEY
 │   ├── mouse.c            # IRQ12: мышь PS/2 (AUX 8042), пакеты 3 байта -> EV_MOUSE
@@ -38,19 +40,22 @@ os/
 │   ├── gui.c / gui.h      # графическая оболочка: рабочий стол, панель, иконки,
 │   │                      # окна «Терминал» и «Файлы», перетаскивание, z-порядок
 │   ├── shell.c / shell.h  # шелл: help/clear/echo/version/mem/memtest/ls/df/cat/touch/write/rm/
-│   │                      # uptime/sleep/run/ps/kill/gui/exit/reboot/halt
+│   │                      # uptime/sleep/run/ps/kill/gui/exit/reboot/halt;
+│   │                      # процесс переднего плана, буфер ввода, Ctrl+C
 │   ├── mem.c / mem.h      # менеджер памяти: bitmap-аллокатор страниц (1..16 МБ), kmalloc/kfree
 │   ├── ata.c / ata.h      # драйвер ATA (PIO-режим, LBA28, чтение и запись секторов + flush cache)
 │   ├── fs.c / fs.h        # файловая система BFS (read-write): суперблок + директория на LBA 128,
 │   │                      # место для данных — first-fit в свободных промежутках, df
-│   ├── vga.c / vga.h      # консоль 80x25: теневой буфер, цвета, скроллинг; в GUI её рисует
+│   ├── vga.c / vga.h      # консоль 80x25: теневой буфер, цвета, скроллинг, ANSI-escape,
+│   │                      # аппаратный курсор; в GUI её рисует
 │   │                      # окно «Терминал»; возврат в режим 03h после графики
 │   ├── io.h               # inb/outb/inw/outw/inl/outl/io_wait (порты ввода-вывода)
 │   ├── util.h             # str_eq / str_starts (libc нет)
 │   ├── types.h            # u8/u16/u32/u64, uptr
 │   └── link.ld            # скрипт линковки (elf64): плоский образ по адресу 0x7E00
-├── user/                  # программы ring 3: crt0.asm, libbp (обёртки int 0x80), link.ld,
-│                          # hello.c, counter.c, spin.c, crash.c -> build/user/*.ELF
+├── user/                  # программы ring 3: crt0.asm, libbp (вызовы, строки, malloc, printf,
+│                          # клавиши, ANSI), link.ld; hello, counter, spin, crash, cat, wc,
+│                          # edit (редактор), snake (игра), malloct (тест кучи) -> *.ELF
 ├── fsroot/                # файлы, попадающие в FS (README.TXT, HELLO.TXT) + собранные *.ELF
 ├── tools/                 # mkfs.py, elfinfo.py, ppm2png.py; nasm/ и zig/ — локально, в .gitignore
 ├── docs/                  # скриншоты
@@ -121,10 +126,14 @@ QEMU:
 ## Процессы и программы
 
 ```
-> run COUNTER.ELF        # запустить программу с диска в фоне
-started pid 1 (COUNTER.ELF)
+> run WC.ELF README.TXT  # программа с аргументами, шелл ждёт её завершения
+      6      28     164 README.TXT
+> run EDIT.ELF NOTE.TXT  # полноэкранный редактор: ^S сохранить, ^Q выйти
+> run SNAKE.ELF          # игра: стрелки, q — выход
+> run COUNTER.ELF &      # '&' — в фоне, приглашение сразу
+started pid 1 (COUNTER.ELF) in background
 [counter pid 1] tick 1 at 5s
-> run SPIN.ELF           # бесконечный цикл: таймер его вытесняет
+> run SPIN.ELF &         # бесконечный цикл: таймер его вытесняет
 > ps
 PID  STATE   CPU(s)  NAME
 0    run     0.0     kernel
@@ -148,21 +157,38 @@ PID  STATE   CPU(s)  NAME
   недоступно), 1..2 ГБ — программа (с 0x40000000) и стек 16 КБ под 0x7FFFF000.
 - **Исключение в ring 3** убивает процесс, в ring 0 — красный экран, как раньше.
 - После выхода процесса задача 0 освобождает его страницы и стек (`mem` это показывает).
+- **Передний план**: `run` без `&` отдаёт программе клавиатуру (буфер 256 байт);
+  Ctrl+C её убивает, Ctrl+D — конец ввода. Ждущий `read` усыпляет процесс, а кадр
+  перематывается на `int 0x80` (`rip -= 2`): проснувшись, процесс повторяет вызов.
+- **Файлы**: `open` читает файл целиком в буфер ядра, `close` записывает изменённый
+  буфер на диск. Убитый процесс теряет несохранённое. Предел файла — 127 КБ.
+- **Куча**: `sbrk` отображает страницы за образом программы (до 4 МБ), `malloc`/`free`
+  в libbp — список свободных блоков со склейкой.
+- **Экран**: консоль понимает ANSI-escape (`ESC[2J`, `ESC[r;cH`, `ESC[K`, цвета `ESC[3Xm`/`4Xm`,
+  `ESC[?25l/h`), поэтому редактор и игра работают и в текстовом режиме, и в окне GUI.
 
 Системные вызовы (`int 0x80`, номер в `rax`, аргументы `rdi`/`rsi`/`rdx`, результат в `rax`):
 
 | № | вызов | |
 |---|---|---|
 | 0 | `exit(code)` | завершить процесс |
-| 1 | `write(buf, len)` | вывести в консоль (до 4096 байт, буфер проверяется) |
+| 1 | `write(fd, buf, len)` | fd 1/2 — консоль, 3+ — файл (буфер проверяется) |
 | 2 | `yield()` | уступить CPU |
 | 3 | `sleep(ms)` | спать, не занимая CPU |
 | 4 | `getpid()` | номер процесса |
 | 5 | `uptime()` | тики PIT (100 в секунду) |
+| 6 | `read(fd, buf, len)` | fd 0 — клавиатура (ждёт; `0x100` — без ожидания), 3+ — файл |
+| 7 | `open(name, flags)` | `O_RDONLY/O_WRONLY/O_RDWR`, `O_CREAT`, `O_TRUNC`, `O_APPEND` → fd |
+| 8 | `close(fd)` | сохранить изменения на диск |
+| 9 | `unlink(name)` | удалить файл |
+| 10 | `readdir(i, name, size*)` | i-й слот директории: 1 файл, 0 пусто, -1 конец |
+| 11 | `sbrk(incr)` | расширить кучу, вернуть старую границу |
 
-Своя программа: положите `user/имя.c` с `int main(void)` (функции из `user/libbp.h`:
-`print`, `print_num`, `sleep_ms`, `getpid`, `uptime_ticks`, `yield`, `exit`), запустите
-`bash build.sh` — в BFS появится `ИМЯ.ELF`, в BpOS: `run ИМЯ.ELF`.
+Своя программа: положите `user/имя.c` с `int main(int argc, char** argv)` и используйте
+`user/libbp.h` — `printf`, `readline`, `getkey`/`poll_key`, `open`/`read`/`write`/`close`,
+`malloc`/`free`/`realloc`, `clear_screen`/`goto_xy`/`set_color`, `sleep_ms`, `uptime_ticks`.
+Запустите `bash build.sh` — в BFS появится `ИМЯ.ELF`, в BpOS: `run ИМЯ.ELF аргументы`.
+Конвейеров (`|`) и перенаправлений (`>`) в шелле пока нет.
 
 ## Дорожная карта
 
@@ -183,6 +209,8 @@ PID  STATE   CPU(s)  NAME
 - [x] Графическая оболочка: BGA 800x600, мышь PS/2, окна, терминал, файлы
 - [x] Многозадачность: вытесняющий планировщик, ring 3, свои таблицы страниц,
       int 0x80, ELF с диска, run/ps/kill
+- [x] Программы v2.1: ввод с клавиатуры (Ctrl/стрелки, Ctrl+C), аргументы, файлы,
+      куча (sbrk + malloc), ANSI-экран; CAT, WC, EDIT, SNAKE
 
 ## Режимы CPU при загрузке
 

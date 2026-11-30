@@ -23,6 +23,7 @@
 #include "vga.h"
 #include "pit.h"
 #include "shell.h"
+#include "file.h"
 
 #define KSTACK_SIZE (16 * 1024)
 
@@ -37,6 +38,7 @@ struct task {
     u32  ticks;             // процессорное время в тиках PIT
     int  exit_code;
     int  reported;          // сообщение о гибели уже напечатано
+    u64  brk_base, brk;     // куча процесса: [brk_base, brk), растёт через sbrk
 };
 
 static struct task tasks[MAX_TASKS];
@@ -64,7 +66,8 @@ int task_current_pid(void) {
     return tasks[cur].pid;
 }
 
-int task_spawn_user(const char* name, u64 cr3, u64 entry, u64 user_rsp) {
+int task_spawn_user(const char* name, u64 cr3, u64 entry, u64 user_rsp,
+                    u64 arg0, u64 arg1, u64 brk) {
     int slot = -1;
     for (int i = 1; i < MAX_TASKS; i++)
         if (tasks[i].state == T_FREE) {
@@ -88,6 +91,7 @@ int task_spawn_user(const char* name, u64 cr3, u64 entry, u64 user_rsp) {
     t->ticks = 0;
     t->exit_code = 0;
     t->reported = 0;
+    t->brk_base = t->brk = brk;
 
     // начальный кадр: iretq из него прыгнет в entry в ring 3
     u64 top = ((u64)(uptr)kstack + KSTACK_SIZE) & ~0xFull;
@@ -100,6 +104,8 @@ int task_spawn_user(const char* name, u64 cr3, u64 entry, u64 user_rsp) {
     f->rflags = 0x202;                  // IF=1
     f->rsp = user_rsp;
     f->ss = SEL_UDATA;
+    f->rdi = arg0;                      // main(argc, argv) через crt0
+    f->rsi = arg1;
     t->rsp = (u64)(uptr)f;
     t->state = T_READY;
     return t->pid;
@@ -160,6 +166,42 @@ u64 task_sleep(struct frame* f, u32 ms) {
     tasks[cur].wake_tick = pit_ticks() + (ms * PIT_FREQ + 999) / 1000;
     tasks[cur].state = T_SLEEPING;
     return schedule(f);
+}
+
+// ждать ввода с консоли: задача засыпает, а кадр перематывается на
+// инструкцию int 0x80 (2 байта: CD 80) — проснувшись, процесс повторит
+// тот же системный вызов (номер и аргументы ещё в регистрах кадра)
+u64 task_wait_input(struct frame* f) {
+    if (cur == 0)
+        return (u64)(uptr)f;
+    f->rip -= 2;
+    tasks[cur].state = T_WAIT_INPUT;
+    return schedule(f);
+}
+
+void task_wake_input(void) {
+    for (int i = 1; i < MAX_TASKS; i++)
+        if (tasks[i].state == T_WAIT_INPUT)
+            tasks[i].state = T_READY;
+}
+
+int task_current_slot(void) {
+    return cur;
+}
+
+// куча процесса: отобразить страницы под [brk, brk+incr), вернуть старый brk
+u64 task_sbrk(long incr) {
+    struct task* t = &tasks[cur];
+    if (cur == 0 || incr < 0)
+        return (u64)-1;
+    u64 old = t->brk, want = t->brk + (u64)incr;
+    if (want > t->brk_base + HEAP_LIMIT || want > USER_STACK_TOP - USER_STACK_SIZE)
+        return (u64)-1;
+    for (u64 p = (old + 4095) & ~0xFFFull; p < want; p += 4096)
+        if (vmm_map_user(t->cr3, p) != 0)
+            return (u64)-1;
+    t->brk = want;
+    return old;
 }
 
 u64 task_exit(struct frame* f, int code) {
@@ -224,6 +266,10 @@ void task_reap(void) {
         struct task* t = &tasks[i];
         if (t->state != T_ZOMBIE)
             continue;
+        int fg = shell_is_foreground(t->pid);
+        // процесс переднего плана, завершившийся штатно или по Ctrl+C, — без сообщения
+        if (fg && (t->exit_code == 0 || t->exit_code == -9))
+            t->reported = 1;
         if (!t->reported) {
             console_newline_if_needed();
             vga_print("[pid ", MSG);
@@ -240,6 +286,9 @@ void task_reap(void) {
             vga_print("]\n", MSG);
             shell_output_interrupted();
         }
+        file_close_all(i);              // несохранённые файлы теряются
+        if (fg)
+            shell_foreground_exited();
         vmm_destroy(t->cr3);
         kfree(t->kstack);
         t->kstack = 0;
@@ -265,7 +314,7 @@ int task_kill(int pid) {
 }
 
 void task_ps(void) {
-    static const char* const names[] = { "free", "ready", "run", "sleep", "zombie" };
+    static const char* const names[] = { "free", "ready", "run", "sleep", "zombie", "input" };
     u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
     u8 head = vga_attr(VGA_YELLOW, VGA_BLACK);
     vga_print("PID  STATE   CPU(s)  NAME\n", head);

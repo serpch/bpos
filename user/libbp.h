@@ -1,26 +1,85 @@
 #ifndef BPOS_LIBBP_H
 #define BPOS_LIBBP_H
 
-// Мини-библиотека для программ BpOS: обёртки над int 0x80.
-// Номер вызова — в rax, аргументы — rdi, rsi, rdx, результат — rax.
+// Мини-библиотека для программ BpOS: системные вызовы (int 0x80),
+// строки, куча, форматированный вывод, клавиши и управление экраном.
+
+#include "keys.h"
 
 typedef unsigned long long u64;
+typedef unsigned int       u32;
+typedef unsigned char      u8;
 
-#define SYS_EXIT   0
-#define SYS_WRITE  1
-#define SYS_YIELD  2
-#define SYS_SLEEP  3
-#define SYS_GETPID 4
-#define SYS_UPTIME 5
+// --- системные вызовы ---
+#define SYS_EXIT    0
+#define SYS_WRITE   1
+#define SYS_YIELD   2
+#define SYS_SLEEP   3
+#define SYS_GETPID  4
+#define SYS_UPTIME  5
+#define SYS_READ    6
+#define SYS_OPEN    7
+#define SYS_CLOSE   8
+#define SYS_UNLINK  9
+#define SYS_READDIR 10
+#define SYS_SBRK    11
+
+#define STDIN  0
+#define STDOUT 1
+#define STDERR 2
+#define READ_NONBLOCK 0x100             // read(STDIN | READ_NONBLOCK, ...) — не ждать
+
+#define O_RDONLY 0x000
+#define O_WRONLY 0x001
+#define O_RDWR   0x002
+#define O_CREAT  0x040
+#define O_TRUNC  0x200
+#define O_APPEND 0x400
 
 void  exit(int code) __attribute__((noreturn));
-long  write(const char* buf, u64 len);
+long  write(int fd, const void* buf, u64 len);
+long  read(int fd, void* buf, u64 len);   // stdin: ждёт клавиш (0 — Ctrl+D)
+int   open(const char* name, int flags);  // fd >= 3 или < 0
+int   close(int fd);                      // запись на диск — здесь
+int   unlink(const char* name);
+int   readdir(int i, char name[32], u32* size);   // 1 файл, 0 пустой слот, -1 конец
+void* sbrk(long incr);                    // (void*)-1 — нет памяти
 void  yield(void);
 void  sleep_ms(u64 ms);
 int   getpid(void);
-u64   uptime_ticks(void);           // тики PIT, 100 в секунду
+u64   uptime_ticks(void);                 // 100 тиков в секунду
 
+// --- строки и память ---
+u64   strlen(const char* s);
+int   strcmp(const char* a, const char* b);
+char* strcpy(char* d, const char* s);
+void* memcpy(void* d, const void* s, u64 n);
+void* memmove(void* d, const void* s, u64 n);
+void* memset(void* d, int c, u64 n);
+int   atoi(const char* s);
+
+void* malloc(u64 n);
+void  free(void* p);
+void* realloc(void* p, u64 n);
+
+// --- вывод ---
 void  print(const char* s);
 void  print_num(u64 n);
+int   printf(const char* fmt, ...);       // %s %d %u %x %c %%, ширина: %5d %-8s %08x
+
+// --- ввод ---
+int   getkey(void);                       // ждать клавишу (коды из keys.h), -1 — EOF
+int   poll_key(void);                     // клавиша или -1, если не нажата
+long  readline(char* buf, u64 max);       // строка с эхом и Backspace; -1 — EOF
+
+// --- экран (ANSI) 80x25, координаты с 0 ---
+#define SCREEN_W 80
+#define SCREEN_H 25
+enum { BLACK, RED, GREEN, YELLOW, BLUE, MAGENTA, CYAN, WHITE };
+void  clear_screen(void);
+void  goto_xy(int x, int y);
+void  set_color(int fg, int bg, int bright);
+void  reset_color(void);
+void  show_cursor(int on);
 
 #endif

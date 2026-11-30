@@ -26,5 +26,7 @@ void vga_set_gui(int on);           // 1 — не писать в 0xB8000; 0 —
 u16  vga_cell(int row, int col);    // ячейка теневого буфера (attr << 8 | символ)
 void vga_cursor(int* row, int* col);
 u32  vga_version(void);             // растёт при каждом изменении консоли
+int  vga_cursor_visible(void);      // программа могла спрятать курсор (ESC[?25l)
+void vga_ansi_reset(void);          // сбросить цвет/курсор после завершения программы
 
 #endif

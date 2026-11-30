@@ -49,8 +49,37 @@ static int load_segment(u64 cr3, const u8* file, u32 file_size, const struct elf
     return 0;
 }
 
+// положить байт в память процесса (страница уже отображена)
+static void poke(u64 cr3, u64 va, u8 v) {
+    *(u8*)(uptr)vmm_lookup(cr3, va) = v;
+}
+
+// argv на стек процесса: строки, затем массив указателей (с завершающим 0).
+// Возвращает rsp (выровнен на 16) и адрес массива argv в *argv_out.
+static u64 push_args(u64 cr3, int argc, char** argv, u64* argv_out) {
+    u64 sp = USER_STACK_TOP;
+    u64 ptrs[9];
+    for (int i = argc - 1; i >= 0; i--) {
+        u64 len = 0;
+        while (argv[i][len])
+            len++;
+        sp -= len + 1;
+        for (u64 k = 0; k <= len; k++)
+            poke(cr3, sp + k, (u8)argv[i][k]);
+        ptrs[i] = sp;
+    }
+    ptrs[argc] = 0;
+    sp = (sp - 8 * (u64)(argc + 1)) & ~0xFull;
+    for (int i = 0; i <= argc; i++)
+        for (int b = 0; b < 8; b++)
+            poke(cr3, sp + (u64)i * 8 + b, (u8)(ptrs[i] >> (8 * b)));
+    *argv_out = sp;
+    return sp;                          // _start: rsp кратен 16, main получит обычный кадр
+}
+
 // 0+ — pid, <0 — ошибка: -1 нет файла, -2 не ELF, -3 нет памяти/плохой сегмент, -4 нет слота
-int proc_spawn(const char* name) {
+// argv[0] — имя программы, argc <= 8, суммарно строки короче строки шелла
+int proc_spawn(const char* name, int argc, char** argv) {
     u32 size = 0;
     u8* file = (u8*)fs_read(name, &size);
     if (!file)
@@ -70,11 +99,18 @@ int proc_spawn(const char* name) {
     if (!cr3)
         goto out;
     const struct elf64_phdr* ph = (const struct elf64_phdr*)(file + eh->phoff);
-    for (int i = 0; i < eh->phnum; i++)
-        if (ph[i].type == PT_LOAD && load_segment(cr3, file, size, &ph[i]) != 0) {
+    u64 image_end = USER_BASE;
+    for (int i = 0; i < eh->phnum; i++) {
+        if (ph[i].type != PT_LOAD)
+            continue;
+        if (load_segment(cr3, file, size, &ph[i]) != 0) {
             vmm_destroy(cr3);
             goto out;
         }
+        if (ph[i].vaddr + ph[i].memsz > image_end)
+            image_end = ph[i].vaddr + ph[i].memsz;
+    }
+    u64 brk = (image_end + 4095) & ~0xFFFull;   // куча начинается за образом
     for (u64 va = USER_STACK_TOP - USER_STACK_SIZE; va < USER_STACK_TOP; va += 4096)
         if (vmm_map_user(cr3, va) != 0) {
             vmm_destroy(cr3);
@@ -86,7 +122,9 @@ int proc_spawn(const char* name) {
         goto out;
     }
 
-    rc = task_spawn_user(name, cr3, eh->entry, USER_STACK_TOP);
+    u64 argv_va = 0;
+    u64 rsp = push_args(cr3, argc, argv, &argv_va);
+    rc = task_spawn_user(name, cr3, eh->entry, rsp, (u64)argc, argv_va, brk);
     if (rc < 0) {
         vmm_destroy(cr3);
         rc = -4;

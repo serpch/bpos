@@ -17,6 +17,7 @@
 #include "mem.h"
 #include "vga.h"
 #include "util.h"
+#include "fs.h"
 
 #define FS_SUPER_LBA 128
 #define FS_DIR_LBA   (FS_SUPER_LBA + 1)
@@ -153,6 +154,10 @@ const char* fs_get(int i, u32* size) {
     return dir[i].name;
 }
 
+int fs_exists(const char* name) {
+    return fs_find(name) != (void*)0;
+}
+
 // прочитать файл целиком в kmalloc-буфер (освобождает вызывающий); 0 — ошибка
 void* fs_read(const char* name, u32* size) {
     struct fs_entry* e = fs_find(name);
@@ -244,58 +249,71 @@ void fs_touch(const char* name) {
     }
 }
 
-// записать text в файл (создать при отсутствии)
-void fs_write(const char* name, const char* text) {
-    u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
-    u32 len = 0;
-    while (text[len])
-        len++;
+// записать len байт data в файл (создать при отсутствии, заменить содержимое).
+// 0 — успех; FS_E_TOO_BIG, FS_E_FULL, FS_E_NAME, FS_E_NOMEM, FS_E_IO — ошибка.
+int fs_store(const char* name, const void* data, u32 len) {
+    if (fs_num < 0)
+        return FS_E_IO;
     u32 sectors = (len + 511) / 512;
-    if (sectors == 0)
-        sectors = 1;
-    if (sectors > FS_MAX_FILE_SECTORS) {
-        vga_print("file too large\n", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
-        return;
-    }
+    if (sectors > FS_MAX_FILE_SECTORS)
+        return FS_E_TOO_BIG;
 
     // место ищем среди свободных промежутков; старые секторы
     // самого файла тоже считаются свободными. Проверяем до
     // создания записи, чтобы при нехватке места не остался пустой файл.
     struct fs_entry* e = fs_find(name);
-    u32 lba = fs_alloc(sectors, e);
-    if (!lba) {
-        vga_print("disk full\n", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
-        return;
+    u32 lba = 0;
+    if (sectors) {
+        lba = fs_alloc(sectors, e);
+        if (!lba)
+            return FS_E_FULL;
     }
     if (!e) {
-        if (fs_create(name) != 0) {
-            vga_print("cannot create file\n", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
-            return;
-        }
+        if (fs_create(name) != 0)
+            return FS_E_NAME;
         e = fs_find(name);
     }
 
-    char* buf = (char*)kmalloc(sectors * 512);
-    if (!buf) {
-        vga_print("out of memory\n", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
-        return;
-    }
-    for (u32 i = 0; i < sectors * 512; i++)
-        buf[i] = 0;
-    for (u32 i = 0; i < len; i++)
-        buf[i] = text[i];
-
-    if (ata_write_sectors(lba, (u8)sectors, buf) != 0) {
-        vga_print("disk write error\n", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
+    if (sectors) {
+        char* buf = (char*)kmalloc(sectors * 512);
+        if (!buf)
+            return FS_E_NOMEM;
+        const char* src = (const char*)data;
+        for (u32 i = 0; i < sectors * 512; i++)
+            buf[i] = i < len ? src[i] : 0;
+        int rc = ata_write_sectors(lba, (u8)sectors, buf);
         kfree(buf);
-        return;
+        if (rc != 0)
+            return FS_E_IO;
     }
-    kfree(buf);
-
     e->lba  = lba;
     e->size = len;
-    fs_persist();
+    return fs_persist() == 0 ? 0 : FS_E_IO;
+}
 
+const char* fs_strerror(int err) {
+    switch (err) {
+    case FS_E_TOO_BIG: return "file too large";
+    case FS_E_FULL:    return "disk full";
+    case FS_E_NAME:    return "cannot create file";
+    case FS_E_NOMEM:   return "out of memory";
+    case FS_E_NOENT:   return "no such file";
+    default:           return "disk I/O error";
+    }
+}
+
+// шелл: write <file> <text>
+void fs_write(const char* name, const char* text) {
+    u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
+    u32 len = 0;
+    while (text[len])
+        len++;
+    int rc = fs_store(name, text, len);
+    if (rc != 0) {
+        vga_print(fs_strerror(rc), vga_attr(VGA_LIGHT_RED, VGA_BLACK));
+        vga_put_char('\n', attr);
+        return;
+    }
     vga_print("written ", attr);
     vga_print_dec(len, vga_attr(VGA_YELLOW, VGA_BLACK));
     vga_print(" bytes to ", attr);
@@ -305,18 +323,24 @@ void fs_write(const char* name, const char* text) {
 
 // удалить файл: запись в директории освобождается, его секторы
 // становятся свободным промежутком для fs_alloc (данные не затираем)
+int fs_unlink(const char* name) {
+    struct fs_entry* e = fs_find(name);
+    if (!e)
+        return FS_E_NOENT;
+    e->name[0] = 0;
+    e->size = 0;
+    return fs_persist() == 0 ? 0 : FS_E_IO;
+}
+
+// шелл: rm <file>
 void fs_rm(const char* name) {
     u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
-    struct fs_entry* e = fs_find(name);
-    if (!e) {
+    if (fs_unlink(name) != 0) {
         vga_print("no such file: ", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
         vga_print(name, attr);
         vga_put_char('\n', attr);
         return;
     }
-    e->name[0] = 0;
-    e->size = 0;
-    fs_persist();
     vga_print("removed: ", attr);
     vga_print(name, vga_attr(VGA_YELLOW, VGA_BLACK));
     vga_put_char('\n', attr);
