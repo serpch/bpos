@@ -1,49 +1,59 @@
 #!/usr/bin/env python3
-# BpOS — сборка файловой системы BFS из каталога fsroot.
-# Использование: python3 mkfs.py <fsroot_dir> <output.bin> [total_sectors]
+# BpOS — сборка файловой системы BFS2 из каталога (с подкаталогами).
+# Использование: python3 mkfs.py <root_dir> <output.bin> [total_sectors]
 #
 # Раскладка FS (номера LBA — в образе bpos.img):
-#   LBA 128: суперблок [magic u32, num_slots u32, total_sectors u32]
-#            total_sectors — размер всей FS в секторах, начиная с суперблока
-#   LBA 129..134: директория, 64 записи по 48 байт
-#   LBA 135+: данные файлов, выровнены по секторам
-# Ядро (kernel/fs.c) размещает новые данные в первый подходящий
-# свободный промежуток, поэтому место после rm/перезаписи переиспользуется.
+#   LBA 256: суперблок [magic "BFS2", num_slots u32, total_sectors u32]
+#   LBA 257..280: таблица записей, 256 записей по 48 байт:
+#            name[32], lba, size, parent (индекс записи каталога или
+#            0xFFFFFFFF — корень), flags (бит 0 — каталог)
+#   LBA 281+: данные файлов, выровнены по секторам
+# Ядро (kernel/fs.c) размещает новые данные first-fit в свободных промежутках.
 
 import os
 import struct
 import sys
 
-MAGIC = 0x42465331
+MAGIC = 0x32534642                 # "BFS2"
 SECTOR = 512
-MAX_FILES = 64
-SUPER_LBA = 128
-DIR_SECTORS = 6
-DATA_LBA_START = SUPER_LBA + 1 + DIR_SECTORS   # 135
-ENTRY_FMT = "<32sIIII"         # name[32], lba, size, res1, res2 = 48 байт
-TOTAL_SECTORS = 2048           # вся FS: 1 МБ (суперблок + директория + данные)
+MAX_ENTRIES = 256
+SUPER_LBA = 256
+DIR_SECTORS = 24
+DATA_LBA_START = SUPER_LBA + 1 + DIR_SECTORS   # 281
+ENTRY_FMT = "<32sIIII"             # name[32], lba, size, parent, flags = 48 байт
+ROOT = 0xFFFFFFFF
+TOTAL_SECTORS = 8192               # вся FS: 4 МБ (суперблок + таблица + данные)
 
 def main():
     root, out_path = sys.argv[1], sys.argv[2]
-    total = int(sys.argv[3]) if len(sys.argv) > 3 else TOTAL_SECTORS   # для тестов
-    names = sorted(n for n in os.listdir(root)
-                   if os.path.isfile(os.path.join(root, n)))
-    if len(names) > MAX_FILES:
-        raise SystemExit(f"too many files: {len(names)} > {MAX_FILES}")
+    total = int(sys.argv[3]) if len(sys.argv) > 3 else TOTAL_SECTORS
 
-    entries = []
+    entries = []                   # (name, lba, size, parent, flags)
     data = bytearray()
     lba = DATA_LBA_START
-    for name in names:
-        content = open(os.path.join(root, name), "rb").read()
-        if len(content) == 0:
-            continue
-        sectors = (len(content) + SECTOR - 1) // SECTOR
-        fname = name.encode("ascii")[:31]
-        entries.append(struct.pack(ENTRY_FMT, fname, lba, len(content), 0, 0))
-        data += content
-        data += b"\x00" * (sectors * SECTOR - len(content))
-        lba += sectors
+
+    def add_dir(path, parent):
+        nonlocal lba, data
+        for name in sorted(os.listdir(path)):
+            full = os.path.join(path, name)
+            bname = name.encode("ascii")
+            if len(bname) > 31:
+                raise SystemExit(f"name too long: {full}")
+            if len(entries) >= MAX_ENTRIES:
+                raise SystemExit(f"too many entries (> {MAX_ENTRIES})")
+            idx = len(entries)
+            if os.path.isdir(full):
+                entries.append([bname, 0, 0, parent, 1])
+                add_dir(full, idx)
+            else:
+                content = open(full, "rb").read()
+                sectors = (len(content) + SECTOR - 1) // SECTOR
+                entries.append([bname, lba if content else 0, len(content), parent, 0])
+                data += content
+                data += b"\x00" * (sectors * SECTOR - len(content))
+                lba += sectors
+
+    add_dir(root, ROOT)
 
     used = 1 + DIR_SECTORS + len(data) // SECTOR
     if used > total:
@@ -52,16 +62,17 @@ def main():
     superblock = struct.pack("<III", MAGIC, len(entries), total)
     superblock += b"\x00" * (SECTOR - len(superblock))
 
-    directory = b"".join(entries)
-    directory += b"\x00" * (DIR_SECTORS * SECTOR - len(directory))
+    table = b"".join(struct.pack(ENTRY_FMT, *e) for e in entries)
+    table += b"\x00" * (DIR_SECTORS * SECTOR - len(table))
 
     with open(out_path, "wb") as f:
         f.write(superblock)
-        f.write(directory)
+        f.write(table)
         f.write(bytes(data))
         f.write(b"\x00" * ((total - used) * SECTOR))   # свободное место
 
-    print(f"mkfs: {len(entries)} files, last data LBA {lba - 1}, "
+    dirs = sum(1 for e in entries if e[4])
+    print(f"mkfs: {len(entries) - dirs} files, {dirs} dirs, last data LBA {lba - 1}, "
           f"free sectors {total - used} of {total}, out={out_path}")
 
 if __name__ == "__main__":

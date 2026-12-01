@@ -3,10 +3,14 @@
 
 #include "types.h"
 
-// Дескрипторы файлов процессов: 0 — ввод консоли, 1/2 — вывод в консоль,
-// 3..MAX_FD-1 — файлы BFS. Файл целиком живёт в буфере ядра, на диск
-// попадает при close() (если менялся).
+// Дескрипторы процессов — ссылки на объекты: ввод консоли, вывод в
+// консоль, файл BFS (целиком в буфере ядра, на диск — при закрытии),
+// конец канала. У задачи MAX_FD дескрипторов; по умолчанию 0 — ввод
+// консоли, 1 и 2 — вывод. Шелл подставляет на 0/1/2 файлы и каналы
+// (перенаправления и конвейеры).
 #define MAX_FD 8
+
+enum { FD_NONE = 0, FD_CON_IN, FD_CON_OUT, FD_FILE, FD_PIPE_R, FD_PIPE_W };
 
 #define O_RDONLY 0x000
 #define O_WRONLY 0x001
@@ -15,10 +19,27 @@
 #define O_TRUNC  0x200
 #define O_APPEND 0x400
 
-int  file_open(int slot, const char* name, int flags);  // fd или <0
-long file_read(int slot, int fd, u8* dst, u64 len);
-long file_write(int slot, int fd, const u8* src, u64 len);
-int  file_close(int slot, int fd);                       // 0 или FS_E_*
-void file_close_all(int slot);                           // без сохранения (процесс умер)
+#define FD_WOULD_BLOCK (-100)           // канал пуст/полон — вызов надо повторить позже
+
+struct fd_ref {
+    int   type;
+    void* obj;
+};
+
+// объекты (шелл создаёт их до запуска процессов)
+void* file_obj_open(const char* path, int cwd, int flags, int* err);
+int   pipe_create(void** rd, void** wr);    // концы чтения/записи
+
+void fd_init_task(int slot);                // 0/1/2 — консоль, остальные пусты
+void fd_install(int slot, int fd, int type, void* obj);    // заменяет (закрывает старое)
+int  fd_type(int slot, int fd);
+
+int  fd_open(int slot, const char* path, int cwd, int flags);     // fd или <0
+long fd_read(int slot, int fd, u8* dst, u64 len);   // FD_WOULD_BLOCK — ждать
+long fd_write(int slot, int fd, const u8* src, u64 len);
+int  fd_close(int slot, int fd);            // 0 или FS_E_*
+int  fd_dup2(int slot, int oldfd, int newfd);
+int  fd_pipe(int slot, int fds[2]);
+void fd_close_all(int slot);                // при завершении процесса (изменённые файлы сохраняются)
 
 #endif

@@ -355,6 +355,18 @@ void vga_cursor(int* row, int* col) {
     *col = cursor_col;
 }
 
+// поставить курсор (для редактора строки шелла)
+void vga_goto(int row, int col) {
+    if (row < 0) row = 0;
+    if (row >= VGA_ROWS) row = VGA_ROWS - 1;
+    if (col < 0) col = 0;
+    if (col > VGA_COLS) col = VGA_COLS;
+    cursor_row = (u8)row;
+    cursor_col = (u8)col;
+    version++;
+    hw_cursor_update();
+}
+
 u32 vga_version(void) {
     return version;
 }

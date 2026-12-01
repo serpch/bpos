@@ -104,3 +104,30 @@ int ata_write_sectors(u32 lba, u8 count, const void* buf) {
     outb(ATA_CMD, ATA_CMD_FLUSH);
     return ata_wait_ready();
 }
+
+// любое число секторов: кусками по 128 (поле SECTCNT — один байт)
+int ata_read(u32 lba, u32 count, void* buf) {
+    u8* p = (u8*)buf;
+    while (count) {
+        u8 n = count > 128 ? 128 : (u8)count;
+        if (ata_read_sectors(lba, n, p) != 0)
+            return -1;
+        lba += n;
+        p += (u32)n * 512;
+        count -= n;
+    }
+    return 0;
+}
+
+int ata_write(u32 lba, u32 count, const void* buf) {
+    const u8* p = (const u8*)buf;
+    while (count) {
+        u8 n = count > 128 ? 128 : (u8)count;
+        if (ata_write_sectors(lba, n, p) != 0)
+            return -1;
+        lba += n;
+        p += (u32)n * 512;
+        count -= n;
+    }
+    return 0;
+}

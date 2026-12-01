@@ -23,6 +23,15 @@ typedef unsigned char      u8;
 #define SYS_UNLINK  9
 #define SYS_READDIR 10
 #define SYS_SBRK    11
+#define SYS_PIPE    16
+#define SYS_DUP2    17
+#define SYS_CHDIR   18
+#define SYS_GETCWD  19
+#define SYS_MKDIR   20
+#define SYS_RMDIR   21
+#define SYS_RENAME  22
+#define SYS_STAT    23
+#define SYS_ISATTY  24
 
 #define STDIN  0
 #define STDOUT 1
@@ -42,7 +51,29 @@ long  read(int fd, void* buf, u64 len);   // stdin: ждёт клавиш (0 —
 int   open(const char* name, int flags);  // fd >= 3 или < 0
 int   close(int fd);                      // запись на диск — здесь
 int   unlink(const char* name);
-int   readdir(int i, char name[32], u32* size);   // 1 файл, 0 пустой слот, -1 конец
+typedef struct {
+    char name[32];
+    u32  size;
+    u32  is_dir;
+} dirent;
+
+typedef struct {
+    u32 size;
+    u32 is_dir;
+} stat_t;
+
+// перебор каталога: it = 0; while ((it = readdir(path, it, &de)) > 0) {...}
+int   readdir(const char* path, int it, dirent* de);   // >0 — следующий it, 0 — конец, <0 — ошибка
+int   stat(const char* path, stat_t* st);            // 0 или <0 (нет такого)
+int   isatty(int fd);                                // 1 — консоль (клавиатура/экран), 0 — файл или канал
+int   pipe(int fds[2]);
+int   dup2(int oldfd, int newfd);
+int   chdir(const char* path);
+int   getcwd(char* buf, u64 len);
+int   mkdir(const char* path);
+int   rmdir(const char* path);
+int   rename(const char* oldp, const char* newp);
+const char* strerror(int err);                     // текст ошибки ФС (коды < 0)
 void* sbrk(long incr);                    // (void*)-1 — нет памяти
 void  yield(void);
 void  sleep_ms(u64 ms);
@@ -71,6 +102,16 @@ int   printf(const char* fmt, ...);       // %s %d %u %x %c %%, ширина: %5
 int   getkey(void);                       // ждать клавишу (коды из keys.h), -1 — EOF
 int   poll_key(void);                     // клавиша или -1, если не нажата
 long  readline(char* buf, u64 max);       // строка с эхом и Backspace; -1 — EOF
+
+// построчное чтение из файла/канала/stdin (без эха): длина строки без '\n' или -1 (EOF)
+typedef struct {
+    int  fd;
+    int  len, pos, eof;
+    char buf[1024];
+} reader;
+void  reader_init(reader* r, int fd);
+long  reader_line(reader* r, char* out, u64 max);
+int   open_input(int argc, char** argv, int i);   // fd файла argv[i] или STDIN, если аргументов нет
 
 // --- экран (ANSI) 80x25, координаты с 0 ---
 #define SCREEN_W 80

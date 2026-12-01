@@ -43,12 +43,12 @@ done
     -o build/kernel.elf
 "$ZIG" objcopy -O binary build/kernel.elf build/kernel.bin
 
-# ядро — ровно 127 секторов (загрузчик читает LBA 1..127 через INT 13h AH=42h)
-KERNEL_MAX=65024
+# ядро — ровно 254 сектора (загрузчик читает LBA 1..254 двумя вызовами INT 13h AH=42h)
+KERNEL_MAX=130048
 KSIZE=$(stat -c%s build/kernel.bin)
 echo "kernel: $KSIZE / $KERNEL_MAX bytes"
 if [ "$KSIZE" -gt "$KERNEL_MAX" ]; then
-    echo "kernel too big: $KSIZE > $KERNEL_MAX bytes (127 sectors)" >&2
+    echo "kernel too big: $KSIZE > $KERNEL_MAX bytes (254 sectors)" >&2
     exit 1
 fi
 truncate -s $KERNEL_MAX build/kernel.bin
@@ -78,14 +78,15 @@ done
 # --- файловая система BFS: fsroot/ + программы (нужен python3 из WSL) ---
 rm -rf build/fsroot
 mkdir -p build/fsroot
-cp fsroot/* build/fsroot/
-cp build/user/*.ELF build/fsroot/
+cp -r fsroot/. build/fsroot/
+mkdir -p build/fsroot/BIN
+cp build/user/*.ELF build/fsroot/BIN/           # программы — в /BIN
 export MSYS2_ARG_CONV_EXCL='*'
 wsl -e python3 tools/mkfs.py build/fsroot build/fs.bin
 
-# --- образ: boot (LBA0) + kernel (LBA1..127) + FS с LBA128 ---
+# --- образ: boot (LBA0) + kernel (LBA1..254) + FS с LBA256 ---
 cat build/boot.bin build/kernel.bin > build/bpos.img
-truncate -s 65536 build/bpos.img        # 128 секторов * 512
+truncate -s 131072 build/bpos.img       # 256 секторов * 512
 cat build/fs.bin >> build/bpos.img
 
 echo "OK: build/bpos.img ($(stat -c%s build/bpos.img 2>/dev/null || stat -f%z build/bpos.img) bytes)"

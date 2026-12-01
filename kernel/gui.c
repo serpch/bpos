@@ -146,7 +146,7 @@ static void draw_desktop(void) {
     gfx_fill(0, TOPBAR_H - 1, GFX_W, 1, RGB(70, 80, 100));
     gfx_text(10, 4, "BpOS", RGB(120, 220, 120), GFX_TRANSPARENT);
     gfx_text(11, 4, "BpOS", RGB(120, 220, 120), GFX_TRANSPARENT);    // «жирный»
-    gfx_text(54, 4, "v2.2 graphical shell", RGB(170, 175, 190), GFX_TRANSPARENT);
+    gfx_text(54, 4, "v2.3 graphical shell", RGB(170, 175, 190), GFX_TRANSPARENT);
 
     u32 s = pit_ticks() / PIT_FREQ;
     char clock[] = "up 00:00:00";
@@ -208,19 +208,27 @@ static void put_dec(char* buf, u32 v) {
 static void draw_files(int cx, int cy, int cw, int ch) {
     gfx_fill(cx, cy, cw, ch, RGB(250, 250, 252));
     gfx_fill(cx, cy, cw, 20, RGB(225, 228, 235));
-    gfx_text(cx + 8, cy + 2, "Name", RGB(40, 40, 60), GFX_TRANSPARENT);
+    // содержимое текущего каталога шелла
+    char path[40];
+    fs_path_of(shell_cwd(), path, sizeof(path));
+    gfx_text(cx + 8, cy + 2, path, RGB(40, 40, 60), GFX_TRANSPARENT);
     gfx_text(cx + cw - 8 * 10, cy + 2, "Bytes", RGB(40, 40, 60), GFX_TRANSPARENT);
     int y = cy + 24, shown = 0;
-    for (int i = 0; i < fs_slots() && y + 16 <= cy + ch; i++) {
-        u32 size;
-        const char* name = fs_get(i, &size);
-        if (!name)
-            continue;
-        char num[12];
-        put_dec(num, size);
-        gfx_fill(cx + 8, y + 4, 8, 10, RGB(240, 200, 90));    // значок файла
-        gfx_text(cx + 22, y, name, RGB(20, 20, 30), GFX_TRANSPARENT);
-        gfx_text(cx + cw - 8 * 10, y, num, RGB(80, 80, 100), GFX_TRANSPARENT);
+    struct fs_dirent de;
+    int it = 0;
+    while (y + 16 <= cy + ch && fs_dir_next(shell_cwd(), &it, &de)) {
+        if (de.is_dir) {
+            gfx_fill(cx + 8, y + 5, 10, 8, RGB(90, 140, 230));     // значок каталога
+            gfx_fill(cx + 8, y + 3, 5, 3, RGB(90, 140, 230));
+            gfx_text(cx + 22, y, de.name, RGB(30, 60, 150), GFX_TRANSPARENT);
+            gfx_text(cx + cw - 8 * 10, y, "<dir>", RGB(80, 80, 100), GFX_TRANSPARENT);
+        } else {
+            char num[12];
+            put_dec(num, de.size);
+            gfx_fill(cx + 8, y + 4, 8, 10, RGB(240, 200, 90));    // значок файла
+            gfx_text(cx + 22, y, de.name, RGB(20, 20, 30), GFX_TRANSPARENT);
+            gfx_text(cx + cw - 8 * 10, y, num, RGB(80, 80, 100), GFX_TRANSPARENT);
+        }
         y += 18;
         shown++;
     }

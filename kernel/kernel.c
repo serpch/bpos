@@ -31,7 +31,7 @@ void kmain(void) {
     vga_clear(vga_attr(VGA_LIGHT_GRAY, VGA_BLACK));
 
     vga_print("========================================\n", vga_attr(VGA_DARK_GRAY, VGA_BLACK));
-    vga_print(" BpOS v2.2 - windows for programs\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
+    vga_print(" BpOS v2.3 - shell and file system\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
     vga_print("========================================\n\n", vga_attr(VGA_DARK_GRAY, VGA_BLACK));
 
     step("GDT with ring 3 segments + TSS... ");
@@ -63,7 +63,7 @@ void kmain(void) {
     task_init();
     ok();
 
-    step("Mounting BFS (LBA 128)... ");
+    step("Mounting BFS2 (LBA 256)... ");
     if (fs_init() == 0)
         ok();
     else

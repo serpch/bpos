@@ -11,7 +11,8 @@ void console_key(u8 c);
 int  console_read(u8* dst, u32 len);    // забрать до len байт ввода (0 — пусто)
 int  console_input_pending(void);
 int  shell_is_foreground(int pid);
-void shell_foreground_exited(void);     // из task_reap: вернуть приглашение
+void shell_foreground_exited(int pid);  // из task_reap: процесс группы завершился
+int  shell_cwd(void);                   // текущий каталог шелла (для окна «Файлы»)
 void shell_detach_foreground(int pid);  // процесс ушёл в окно: шелл снова принимает команды
 
 // вывод фоновых процессов идёт поверх приглашения шелла:

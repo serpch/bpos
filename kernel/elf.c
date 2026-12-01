@@ -78,12 +78,17 @@ static u64 push_args(u64 cr3, int argc, char** argv, u64* argv_out) {
 }
 
 // 0+ — pid, <0 — ошибка: -1 нет файла, -2 не ELF, -3 нет памяти/плохой сегмент, -4 нет слота
+// path — путь к ELF (от cwd), cwd станет текущим каталогом процесса;
 // argv[0] — имя программы, argc <= 8, суммарно строки короче строки шелла
-int proc_spawn(const char* name, int argc, char** argv) {
+int proc_spawn(const char* path, int cwd, int argc, char** argv) {
     u32 size = 0;
-    u8* file = (u8*)fs_read(name, &size);
+    u8* file = (u8*)fs_read(path, cwd, &size);
     if (!file)
         return -1;
+    const char* name = path;            // имя задачи — последний компонент пути
+    for (const char* p = path; *p; p++)
+        if (*p == '/')
+            name = p + 1;
 
     const struct elf64_ehdr* eh = (const struct elf64_ehdr*)file;
     int rc = -2;
@@ -133,6 +138,8 @@ int proc_spawn(const char* name, int argc, char** argv) {
     if (rc < 0) {
         vmm_destroy(cr3);
         rc = -4;
+    } else {
+        task_set_cwd(task_slot_of_pid(rc), cwd);
     }
 out:
     kfree(file);

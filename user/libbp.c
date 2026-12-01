@@ -43,8 +43,59 @@ int unlink(const char* name) {
     return (int)syscall3(SYS_UNLINK, (u64)name, 0, 0);
 }
 
-int readdir(int i, char name[32], u32* size) {
-    return (int)syscall3(SYS_READDIR, (u64)i, (u64)name, (u64)size);
+int stat(const char* path, stat_t* st) {
+    return (int)syscall3(SYS_STAT, (u64)path, (u64)st, 0);
+}
+
+int isatty(int fd) {
+    return (int)syscall3(SYS_ISATTY, (u64)fd, 0, 0);
+}
+
+int pipe(int fds[2]) {
+    return (int)syscall3(SYS_PIPE, (u64)fds, 0, 0);
+}
+
+int dup2(int oldfd, int newfd) {
+    return (int)syscall3(SYS_DUP2, (u64)oldfd, (u64)newfd, 0);
+}
+
+int chdir(const char* path) {
+    return (int)syscall3(SYS_CHDIR, (u64)path, 0, 0);
+}
+
+int getcwd(char* buf, u64 len) {
+    return (int)syscall3(SYS_GETCWD, (u64)buf, len, 0);
+}
+
+int mkdir(const char* path) {
+    return (int)syscall3(SYS_MKDIR, (u64)path, 0, 0);
+}
+
+int rmdir(const char* path) {
+    return (int)syscall3(SYS_RMDIR, (u64)path, 0, 0);
+}
+
+int rename(const char* oldp, const char* newp) {
+    return (int)syscall3(SYS_RENAME, (u64)oldp, (u64)newp, 0);
+}
+
+const char* strerror(int err) {
+    switch (err) {
+    case -2:  return "file too large";
+    case -3:  return "disk full";
+    case -4:  return "bad name";
+    case -5:  return "out of memory";
+    case -7:  return "no such file or directory";
+    case -8:  return "not a directory";
+    case -9:  return "is a directory";
+    case -10: return "directory not empty";
+    case -11: return "already exists";
+    default:  return "error";
+    }
+}
+
+int readdir(const char* path, int it, dirent* de) {
+    return (int)syscall3(SYS_READDIR, (u64)path, (u64)it, (u64)de);
 }
 
 void* sbrk(long incr) {
@@ -352,6 +403,7 @@ int poll_key(void) {
     return n == 1 ? c : -1;
 }
 
+// эхо набора — в stderr (терминал), чтобы не попасть в канал или файл stdout
 long readline(char* buf, u64 max) {
     u64 n = 0;
     for (;;) {
@@ -362,20 +414,20 @@ long readline(char* buf, u64 max) {
             break;
         }
         if (c == KEY_ENTER) {
-            print("\n");
+            write(STDERR, "\n", 1);
             break;
         }
         if (c == KEY_BACKSPACE) {
             if (n > 0) {
                 n--;
-                print("\b \b");
+                write(STDERR, "\b \b", 3);
             }
             continue;
         }
         if (c >= 32 && c < 127 && n + 1 < max) {
             char ch = (char)c;
             buf[n++] = ch;
-            write(STDOUT, &ch, 1);
+            write(STDERR, &ch, 1);
         }
     }
     buf[n] = 0;
@@ -402,4 +454,45 @@ void reset_color(void) {
 
 void show_cursor(int on) {
     print(on ? "\x1b[?25h" : "\x1b[?25l");
+}
+
+// --- построчное чтение ---
+
+void reader_init(reader* r, int fd) {
+    r->fd = fd;
+    r->len = r->pos = r->eof = 0;
+}
+
+long reader_line(reader* r, char* out, u64 max) {
+    if (r->fd == STDIN && isatty(STDIN))
+        return readline(out, max);      // с клавиатуры — с эхом и Backspace
+    u64 n = 0;
+    int got = 0;
+    for (;;) {
+        if (r->pos == r->len) {
+            if (r->eof)
+                break;
+            long k = read(r->fd, r->buf, sizeof(r->buf));
+            if (k <= 0) {
+                r->eof = 1;
+                break;
+            }
+            r->len = (int)k;
+            r->pos = 0;
+        }
+        char c = r->buf[r->pos++];
+        got = 1;
+        if (c == '\n')
+            break;
+        if (c != '\r' && n + 1 < max)
+            out[n++] = c;
+    }
+    out[n] = 0;
+    return got ? (long)n : -1;
+}
+
+int open_input(int argc, char** argv, int i) {
+    if (i >= argc)
+        return STDIN;
+    return open(argv[i], O_RDONLY);
 }

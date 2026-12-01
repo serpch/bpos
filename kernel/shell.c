@@ -1,7 +1,14 @@
 // ============================================
-// BpOS — простейший командный шелл
-// Команды: help, clear, echo, mem, memtest, ls, df, cat, touch, write, rm,
-//          uptime, sleep, run, ps, kill, gui, exit, version, reboot, halt
+// BpOS — командный шелл (задача 0)
+// Строка: слова, "кавычки", конвейер |, перенаправления < > >>, фон &.
+// Команды: встроенные (cd, pwd, ps, kill, gui, ...) или программы —
+// путь, ИМЯ.ELF в текущем каталоге, /BIN/ИМЯ.ELF. ls/cat/rm/echo/mkdir
+// берутся из /BIN, если там есть, иначе встроенные.
+// Конвейер: процессы стадий запускаются сразу, между ними — каналы;
+// без & это группа переднего плана: клавиши идут в её ввод (стадии с
+// fd 0 = консоль), Ctrl+C убивает всю группу, приглашение — когда все
+// завершились. Редактор строки: ←/→, Home/End, Delete, история ↑/↓,
+// Tab — дополнение команд и путей.
 // ============================================
 
 #include "types.h"
@@ -15,80 +22,815 @@
 #include "task.h"
 #include "shell.h"
 #include "keys.h"
+#include "file.h"
 
-#define LINE_MAX 128
-
-static char line[LINE_MAX];
-static int line_len = 0;
-
-static const u8 input_attr = VGA_LIGHT_GRAY;    // цвет вводимых символов
-
-static u32 prompt_version = 0;          // vga_version() сразу после вывода "> "
-
-static void prompt(void) {
-    vga_print("> ", vga_attr(VGA_LIGHT_CYAN, VGA_BLACK));
-    prompt_version = vga_version();
-}
-
-static void print_2d(u32 v, u8 attr) {
-    vga_put_char((char)('0' + v / 10), attr);
-    vga_put_char((char)('0' + v % 10), attr);
-}
-
-static void cmd_uptime(void) {
-    u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
-    u32 t = pit_ticks();
-    u32 secs = t / PIT_FREQ;
-    vga_print("up ", attr);
-    vga_print_dec(secs / 3600, attr);
-    vga_put_char(':', attr);
-    print_2d((secs / 60) % 60, attr);
-    vga_put_char(':', attr);
-    print_2d(secs % 60, attr);
-    vga_print(" (", attr);
-    vga_print_dec(t, attr);
-    vga_print(" ticks @ ", attr);
-    vga_print_dec(PIT_FREQ, attr);
-    vga_print(" Hz)\n", attr);
-}
-
-// sleep N — пауза N секунд (0..3600)
-static void cmd_sleep(const char* arg) {
-    u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
-    u32 n = 0;
-    if (!*arg) {
-        vga_print("usage: sleep <seconds>\n", attr);
-        return;
-    }
-    for (; *arg; arg++) {
-        if (*arg < '0' || *arg > '9' || n > 3600) {
-            vga_print("sleep: expected number 0..3600\n", attr);
-            return;
-        }
-        n = n * 10 + (u32)(*arg - '0');
-    }
-    if (n > 3600) {
-        vga_print("sleep: expected number 0..3600\n", attr);
-        return;
-    }
-    pit_sleep_ms(n * 1000);
-}
-
-int proc_spawn(const char* name, int argc, char** argv);    // elf.c
-
-// --- процесс переднего плана и ввод консоли ---
-// Пока программа запущена без '&', шелл молчит: клавиши копятся в
-// input[] и отдаются ей через read(0, ...), Ctrl+C её убивает.
-
+#define LINE_MAX   160
+#define HIST_MAX   16
+#define MAX_ARGS   8
+#define MAX_STAGES 4
 #define INPUT_SIZE 256
-#define MAX_ARGS 8
 
-static int fg_pid = 0;
+static const u8 input_attr = VGA_LIGHT_GRAY;
+#define ATTR_TEXT vga_attr(VGA_LIGHT_GRAY, VGA_BLACK)
+#define ATTR_ERR  vga_attr(VGA_LIGHT_RED, VGA_BLACK)
+#define ATTR_HI   vga_attr(VGA_YELLOW, VGA_BLACK)
+
+int proc_spawn(const char* path, int cwd, int argc, char** argv);   // elf.c
+
+// --- состояние ---
+static char line[LINE_MAX];
+static int line_len = 0, line_pos = 0;          // длина и позиция курсора
+static int drawn_len = 0;                       // сколько символов строки на экране
+static char history[HIST_MAX][LINE_MAX];
+static int hist_count = 0, hist_pos = 0;
+static int cwd = FS_ROOT;
+static int prompt_len = 0;
+static u32 prompt_version = 0;                  // vga_version() сразу после приглашения
+static volatile int need_prompt = 0;
+
+static int fg_pids[MAX_STAGES];                 // группа переднего плана
+static int fg_count = 0;
 static u8 input[INPUT_SIZE];
 static u32 in_head = 0, in_tail = 0;
 
+int shell_cwd(void) {
+    return cwd;
+}
+
+static void print_err(const char* a, const char* b) {
+    vga_print(a, ATTR_ERR);
+    if (b) {
+        vga_print(": ", ATTR_TEXT);
+        vga_print(b, ATTR_TEXT);
+    }
+    vga_put_char('\n', ATTR_TEXT);
+}
+
+static void prompt(void) {
+    char path[96];
+    fs_path_of(cwd, path, sizeof(path));
+    vga_print(path, vga_attr(VGA_LIGHT_BLUE, VGA_BLACK));
+    vga_print("> ", vga_attr(VGA_LIGHT_CYAN, VGA_BLACK));
+    prompt_len = (int)str_len(path) + 2;
+    prompt_version = vga_version();
+    drawn_len = 0;
+}
+
+// --- редактор строки ---
+
+// перерисовать строку: курсор строки — line_pos; начало строки вычисляется
+// от текущего положения курсора на экране (сдвиг строк при прокрутке учтён)
+static void redraw_from(int from) {
+    int r, c;
+    vga_cursor(&r, &c);
+    int start = r * VGA_COLS + c - line_pos;    // абсолютная позиция начала строки
+    int at = start + from;
+    vga_goto(at / VGA_COLS, at % VGA_COLS);
+    u8 attr = vga_attr(input_attr, VGA_BLACK);
+    for (int i = from; i < line_len; i++)
+        vga_put_char(line[i], attr);
+    for (int i = line_len; i < drawn_len; i++)
+        vga_put_char(' ', attr);                // стереть хвост старой строки
+    // после печати экран мог прокрутиться — начало считаем от конца
+    vga_cursor(&r, &c);
+    int end = r * VGA_COLS + c;
+    int printed = (line_len > drawn_len ? line_len : drawn_len) - from;
+    start = end - printed - from;
+    drawn_len = line_len;
+    int target = start + line_pos;
+    vga_goto(target / VGA_COLS, target % VGA_COLS);
+}
+
+// курсор строки (и экрана) — на позицию to; экранный курсор сейчас на line_pos
+static void move_cursor(int to) {
+    int r, c;
+    vga_cursor(&r, &c);
+    int target = r * VGA_COLS + c + (to - line_pos);
+    line_pos = to;
+    vga_goto(target / VGA_COLS, target % VGA_COLS);
+}
+
+// заменить строку целиком (история)
+static void set_line(const char* s) {
+    move_cursor(0);
+    line_len = 0;
+    while (s[line_len] && line_len < LINE_MAX - 1) {
+        line[line_len] = s[line_len];
+        line_len++;
+    }
+    redraw_from(0);                             // line_pos == 0
+    move_cursor(line_len);
+}
+
+static void insert_char(char ch) {
+    if (line_len >= LINE_MAX - 1)
+        return;
+    if (line_pos == line_len) {                 // быстрый путь — в конец
+        line[line_len++] = ch;
+        line_pos++;
+        drawn_len = line_len;
+        vga_put_char(ch, vga_attr(input_attr, VGA_BLACK));
+        return;
+    }
+    for (int i = line_len; i > line_pos; i--)
+        line[i] = line[i - 1];
+    line[line_pos] = ch;
+    line_len++;
+    int from = line_pos;
+    line_pos++;
+    // курсор на экране всё ещё на from — redraw_from считает от line_pos
+    line_pos--;
+    redraw_from(from);
+    move_cursor(from + 1);
+}
+
+static void delete_at(int pos) {
+    if (pos < 0 || pos >= line_len)
+        return;
+    for (int i = pos; i < line_len - 1; i++)
+        line[i] = line[i + 1];
+    line_len--;
+    move_cursor(pos);
+    redraw_from(pos);
+}
+
+static void history_add(const char* s) {
+    if (!s[0])
+        return;
+    if (hist_count && str_eq(history[(hist_count - 1) % HIST_MAX], s))
+        return;
+    char* d = history[hist_count % HIST_MAX];
+    int i = 0;
+    for (; s[i] && i < LINE_MAX - 1; i++)
+        d[i] = s[i];
+    d[i] = 0;
+    hist_count++;
+}
+
+// --- разбор строки ---
+
+enum { T_WORD, T_PIPE, T_IN, T_OUT, T_APPEND, T_BG };
+
+struct stage {
+    char* argv[MAX_ARGS + 1];
+    int argc;
+    char* in;                                   // < файл
+    char* out;                                  // > или >> файл
+    int append;
+};
+
+static char words[LINE_MAX * 2];                // слова без кавычек, через \0
+
+// разбить строку на стадии; 0 — успех, <0 — синтаксическая ошибка (уже напечатана)
+static int parse(const char* s, struct stage* st, int* nst, int* bg) {
+    int n = 0, wpos = 0;
+    *bg = 0;
+    for (int i = 0; i < MAX_STAGES; i++) {
+        st[i].argc = 0;
+        st[i].in = st[i].out = 0;
+        st[i].append = 0;
+    }
+    char** pending = 0;                         // куда положить следующее слово (< или >)
+    while (*s) {
+        while (*s == ' ')
+            s++;
+        if (!*s)
+            break;
+        if (*bg) {
+            print_err("syntax error", "'&' must be last");
+            return -1;
+        }
+        if (*s == '|' || *s == '<' || *s == '>' || *s == '&') {
+            if (pending) {
+                print_err("syntax error", "file name expected");
+                return -1;
+            }
+            if (*s == '|') {
+                if (st[n].argc == 0 || n + 1 >= MAX_STAGES) {
+                    print_err("syntax error", n + 1 >= MAX_STAGES ? "too many | (max 4 stages)" : "empty command");
+                    return -1;
+                }
+                n++;
+                s++;
+            } else if (*s == '<') {
+                pending = &st[n].in;
+                s++;
+            } else if (*s == '>') {
+                st[n].append = s[1] == '>';
+                s += st[n].append ? 2 : 1;
+                pending = &st[n].out;
+            } else {
+                *bg = 1;
+                s++;
+            }
+            continue;
+        }
+        // слово (с кавычками "...")
+        char* w = &words[wpos];
+        while (*s && *s != ' ' && *s != '|' && *s != '<' && *s != '>' && *s != '&') {
+            if (*s == '"') {
+                s++;
+                while (*s && *s != '"' && wpos < (int)sizeof(words) - 2)
+                    words[wpos++] = *s++;
+                if (*s == '"')
+                    s++;
+            } else if (wpos < (int)sizeof(words) - 2) {
+                words[wpos++] = *s++;
+            } else {
+                s++;
+            }
+        }
+        words[wpos++] = 0;
+        if (pending) {
+            *pending = w;
+            pending = 0;
+        } else if (st[n].argc < MAX_ARGS) {
+            st[n].argv[st[n].argc++] = w;
+        } else {
+            print_err("too many arguments", "max 8");
+            return -1;
+        }
+    }
+    if (pending) {
+        print_err("syntax error", "file name expected");
+        return -1;
+    }
+    if (st[n].argc == 0) {
+        if (n > 0)
+            print_err("syntax error", "empty command after |");
+        return n > 0 ? -1 : 1;                  // 1 — пустая строка
+    }
+    for (int i = 0; i <= n; i++) {
+        st[i].argv[st[i].argc] = 0;
+        if ((st[i].in && i > 0) || (st[i].out && i < n)) {
+            print_err("syntax error", "< only on the first command, > only on the last");
+            return -1;
+        }
+    }
+    *nst = n + 1;
+    return 0;
+}
+
+// --- поиск программ ---
+
+static char upper(char c) {
+    return (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+}
+
+static int is_file(const char* path) {
+    u32 size;
+    int isdir;
+    return fs_stat(path, cwd, &size, &isdir) == 0 && !isdir;
+}
+
+// путь к ELF для команды name (в out); 0 — найдено
+static int find_program(const char* name, char* out, int max) {
+    int len = (int)str_len(name);
+    if (len + 10 >= max)
+        return -1;
+    int has_slash = 0;
+    for (int i = 0; name[i]; i++)
+        if (name[i] == '/')
+            has_slash = 1;
+    // как есть и с .ELF
+    for (int i = 0; i <= len; i++)
+        out[i] = name[i];
+    if (is_file(out))
+        return 0;
+    const char* ext = ".ELF";
+    for (int i = 0; i < 5; i++)
+        out[len + i] = ext[i];
+    if (is_file(out))
+        return 0;
+    if (has_slash)
+        return -1;
+    // /BIN/NAME.ELF
+    const char* bin = "/BIN/";
+    int p = 0;
+    for (; bin[p]; p++)
+        out[p] = bin[p];
+    for (int i = 0; i < len; i++)
+        out[p++] = upper(name[i]);
+    for (int i = 0; i < 5; i++)
+        out[p + i] = ext[i];
+    return is_file(out) ? 0 : -1;
+}
+
+// --- встроенные команды ---
+
+static void print_2d(u32 v) {
+    vga_put_char((char)('0' + v / 10), ATTR_TEXT);
+    vga_put_char((char)('0' + v % 10), ATTR_TEXT);
+}
+
+static int parse_uint(const char* s, u32 max, u32* out) {
+    u32 n = 0;
+    if (!*s)
+        return -1;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9' || n > max)
+            return -1;
+        n = n * 10 + (u32)(*s - '0');
+    }
+    if (n > max)
+        return -1;
+    *out = n;
+    return 0;
+}
+
+static void cmd_help(void) {
+    u8 a = ATTR_TEXT, h = ATTR_HI;
+    vga_print("built-in: ", a);
+    vga_print("cd pwd ls cat echo touch write rm mkdir rmdir df mem memtest\n", h);
+    vga_print("          ps kill run uptime sleep clear gui exit version reboot halt\n", h);
+    vga_print("programs: ", a);
+    vga_print("any name from /BIN (ls -l, cat, wc, grep, head, tail, sort, more,\n", h);
+    vga_print("          cp, mv, rm, mkdir, echo, edit, snake, clock, paint, life, calc)\n", h);
+    vga_print("syntax:   ", a);
+    vga_print("cmd args | cmd > FILE  >> FILE  < FILE  &   \"quoted words\"\n", h);
+    vga_print("keys:     ", a);
+    vga_print("<- -> Home End Del, Up/Down history, Tab completion, Ctrl+C\n", h);
+    vga_print("see also: cat /DOCS/GUIDE.TXT\n", a);
+}
+
+static void cmd_kill(int argc, char** argv) {
+    for (int i = 1; i < argc; i++) {
+        u32 pid;
+        if (parse_uint(argv[i], 100000, &pid) != 0) {
+            print_err("kill: bad pid", argv[i]);
+            continue;
+        }
+        int r = task_kill((int)pid);
+        if (r == -2)
+            print_err("kill: pid 0 is the kernel", 0);
+        else if (r == -1)
+            print_err("kill: no such process", argv[i]);
+    }
+    if (argc < 2)
+        vga_print("usage: kill <pid>...\n", ATTR_TEXT);
+}
+
+static void cmd_cd(int argc, char** argv) {
+    const char* p = argc > 1 ? argv[1] : "/";
+    int d = fs_resolve(p, cwd);
+    if (d < 0 && d != FS_ROOT) {
+        print_err("cd", fs_strerror(d));
+        return;
+    }
+    if (!fs_is_dir(d)) {
+        print_err("cd", fs_strerror(FS_E_NOTDIR));
+        return;
+    }
+    cwd = d;
+}
+
+// встроенная команда; 1 — выполнена, 0 — такой нет
+static int run_builtin(int argc, char** argv) {
+    const char* c = argv[0];
+    u8 a = ATTR_TEXT;
+    if (str_eq(c, "help")) {
+        cmd_help();
+    } else if (str_eq(c, "clear")) {
+        vga_clear(a);
+    } else if (str_eq(c, "echo")) {
+        for (int i = 1; i < argc; i++) {
+            vga_print(argv[i], a);
+            if (i + 1 < argc)
+                vga_put_char(' ', a);
+        }
+        vga_put_char('\n', a);
+    } else if (str_eq(c, "cd")) {
+        cmd_cd(argc, argv);
+    } else if (str_eq(c, "pwd")) {
+        char path[96];
+        fs_path_of(cwd, path, sizeof(path));
+        vga_print(path, a);
+        vga_put_char('\n', a);
+    } else if (str_eq(c, "ls")) {
+        fs_list(argc > 1 ? argv[1] : ".", cwd);
+    } else if (str_eq(c, "cat")) {
+        for (int i = 1; i < argc; i++)
+            fs_cat(argv[i], cwd);
+    } else if (str_eq(c, "touch")) {
+        for (int i = 1; i < argc; i++)
+            fs_touch(argv[i], cwd);
+    } else if (str_eq(c, "rm")) {
+        for (int i = 1; i < argc; i++)
+            fs_rm(argv[i], cwd);
+    } else if (str_eq(c, "mkdir")) {
+        for (int i = 1; i < argc; i++)
+            fs_mkdir_cmd(argv[i], cwd);
+    } else if (str_eq(c, "rmdir")) {
+        for (int i = 1; i < argc; i++)
+            fs_rmdir_cmd(argv[i], cwd);
+    } else if (str_eq(c, "write")) {
+        if (argc < 3) {
+            vga_print("usage: write <file> <text...>\n", a);
+        } else {
+            char text[LINE_MAX];
+            int p = 0;
+            for (int i = 2; i < argc; i++) {
+                for (int k = 0; argv[i][k] && p < LINE_MAX - 2; k++)
+                    text[p++] = argv[i][k];
+                if (i + 1 < argc && p < LINE_MAX - 2)
+                    text[p++] = ' ';
+            }
+            text[p] = 0;
+            fs_write(argv[1], cwd, text);
+        }
+    } else if (str_eq(c, "df")) {
+        fs_df();
+    } else if (str_eq(c, "mem")) {
+        mem_print_stats();
+    } else if (str_eq(c, "memtest")) {
+        mem_self_test();
+    } else if (str_eq(c, "ps")) {
+        task_ps();
+    } else if (str_eq(c, "kill")) {
+        cmd_kill(argc, argv);
+    } else if (str_eq(c, "gui")) {
+        if (gui_active())
+            vga_print("already in graphical shell\n", a);
+        else if (gui_start() != 0)
+            print_err("gui: no Bochs/QEMU BGA video (run QEMU with -vga std)", 0);
+    } else if (str_eq(c, "exit")) {
+        if (gui_active())
+            gui_request_exit();
+        else
+            vga_print("exit: not in graphical shell (use halt/reboot)\n", a);
+    } else if (str_eq(c, "uptime")) {
+        u32 t = pit_ticks(), s = t / PIT_FREQ;
+        vga_print("up ", a);
+        vga_print_dec(s / 3600, a);
+        vga_put_char(':', a);
+        print_2d(s / 60 % 60);
+        vga_put_char(':', a);
+        print_2d(s % 60);
+        vga_print(" (", a);
+        vga_print_dec(t, a);
+        vga_print(" ticks @ 100 Hz)\n", a);
+    } else if (str_eq(c, "sleep")) {
+        u32 n;
+        if (argc < 2 || parse_uint(argv[1], 3600, &n) != 0)
+            vga_print("usage: sleep <seconds 0..3600>\n", a);
+        else
+            pit_sleep_ms(n * 1000);
+    } else if (str_eq(c, "version")) {
+        vga_print("BpOS v2.3 - shell and file system\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
+        vga_print("kernel: x86_64, ring 0/3, scheduler, int 0x80, ELF, pipes, BFS2, BGA\n", a);
+    } else if (str_eq(c, "reboot")) {
+        vga_print("rebooting...\n", ATTR_ERR);
+        outb(0x64, 0xFE);                       // импульс на контроллере клавиатуры
+        for (;;)
+            __asm__ volatile("hlt");
+    } else if (str_eq(c, "halt")) {
+        vga_print("system halted\n", ATTR_ERR);
+        __asm__ volatile("cli");
+        for (;;)
+            __asm__ volatile("hlt");
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+// команды, которые есть и программами в /BIN: программа приоритетнее
+static int prefer_program(const char* c) {
+    return str_eq(c, "ls") || str_eq(c, "cat") || str_eq(c, "rm") ||
+           str_eq(c, "echo") || str_eq(c, "mkdir");
+}
+
+static const char* const builtin_names[] = {
+    "cd", "pwd", "ls", "cat", "echo", "touch", "write", "rm", "mkdir", "rmdir", "df",
+    "mem", "memtest", "ps", "kill", "run", "uptime", "sleep", "clear", "gui", "exit",
+    "version", "reboot", "halt", "help", 0,
+};
+
+// --- запуск конвейера ---
+
+static void spawn_error(const char* name, int rc) {
+    if (rc == -2)
+        print_err("not an x86_64 BpOS executable", name);
+    else if (rc == -3)
+        print_err("out of memory", name);
+    else if (rc == -4)
+        print_err("too many processes", name);
+    else
+        print_err("cannot start", name);
+}
+
+static void run_pipeline(struct stage* st, int n, int bg) {
+    char paths[MAX_STAGES][96];
+    for (int i = 0; i < n; i++)
+        if (find_program(st[i].argv[0], paths[i], sizeof(paths[i])) != 0) {
+            vga_print(st[i].argv[0], ATTR_ERR);
+            vga_print(": command not found\n", ATTR_TEXT);
+            return;
+        }
+
+    // перенаправления: открыть файлы до запуска (ошибка — ничего не запускаем)
+    void* in_obj = 0;
+    void* out_obj = 0;
+    int err = 0;
+    if (st[0].in) {
+        in_obj = file_obj_open(st[0].in, cwd, O_RDONLY, &err);
+        if (!in_obj) {
+            print_err(st[0].in, fs_strerror(err));
+            return;
+        }
+    }
+    if (st[n - 1].out) {
+        int fl = O_WRONLY | O_CREAT | (st[n - 1].append ? O_APPEND : O_TRUNC);
+        out_obj = file_obj_open(st[n - 1].out, cwd, fl, &err);
+        if (!out_obj) {
+            print_err(st[n - 1].out, fs_strerror(err));
+            if (in_obj) {                       // ссылка ещё ничья: отдать через временный fd
+                fd_install(0, MAX_FD - 1, FD_FILE, in_obj);
+                fd_close(0, MAX_FD - 1);
+            }
+            return;
+        }
+    }
+
+    // запустить стадии (ядро не вытесняет задачу 0: до первого hlt никто не стартует)
+    int pids[MAX_STAGES], slots[MAX_STAGES];
+    for (int i = 0; i < n; i++) {
+        pids[i] = proc_spawn(paths[i], cwd, st[i].argc, st[i].argv);
+        if (pids[i] < 0) {
+            spawn_error(st[i].argv[0], pids[i]);
+            for (int k = 0; k < i; k++)
+                task_kill(pids[k]);
+            if (in_obj) { fd_install(0, MAX_FD - 1, FD_FILE, in_obj); fd_close(0, MAX_FD - 1); }
+            if (out_obj) { fd_install(0, MAX_FD - 1, FD_FILE, out_obj); fd_close(0, MAX_FD - 1); }
+            return;
+        }
+        slots[i] = task_slot_of_pid(pids[i]);
+    }
+    if (in_obj)
+        fd_install(slots[0], 0, FD_FILE, in_obj);
+    if (out_obj)
+        fd_install(slots[n - 1], 1, FD_FILE, out_obj);
+    for (int i = 0; i + 1 < n; i++) {           // каналы между стадиями
+        void *rd, *wr;
+        if (pipe_create(&rd, &wr) != 0) {
+            print_err("out of memory for pipe", 0);
+            for (int k = 0; k < n; k++)
+                task_kill(pids[k]);
+            return;
+        }
+        fd_install(slots[i], 1, FD_PIPE_W, wr);
+        fd_install(slots[i + 1], 0, FD_PIPE_R, rd);
+    }
+
+    if (bg) {
+        vga_print("started in background: pid", ATTR_TEXT);
+        for (int i = 0; i < n; i++) {
+            vga_put_char(' ', ATTR_TEXT);
+            vga_print_dec((u32)pids[i], ATTR_HI);
+        }
+        vga_put_char('\n', ATTR_TEXT);
+        return;
+    }
+    fg_count = n;
+    for (int i = 0; i < n; i++)
+        fg_pids[i] = pids[i];
+    in_head = in_tail = 0;
+}
+
+static void execute(char* s) {
+    struct stage st[MAX_STAGES];
+    int n = 0, bg = 0;
+    if (parse(s, st, &n, &bg) != 0)
+        return;
+    // `run PROG args` — то же, что PROG args (обязательно программа)
+    if (n == 1 && str_eq(st[0].argv[0], "run")) {
+        if (st[0].argc < 2) {
+            vga_print("usage: run <program> [args...] [&]\n", ATTR_TEXT);
+            return;
+        }
+        for (int i = 0; i < st[0].argc; i++)
+            st[0].argv[i] = st[0].argv[i + 1];
+        st[0].argc--;
+        run_pipeline(st, 1, bg);
+        return;
+    }
+    int simple = (n == 1 && !st[0].in && !st[0].out && !bg);
+    if (simple) {
+        char tmp[96];
+        if (!(prefer_program(st[0].argv[0]) && find_program(st[0].argv[0], tmp, sizeof(tmp)) == 0))
+            if (run_builtin(st[0].argc, st[0].argv))
+                return;
+    }
+    run_pipeline(st, n, bg);
+}
+
+// --- автодополнение ---
+
+static int ci_prefix(const char* name, const char* pre, int len) {
+    for (int i = 0; i < len; i++) {
+        char a = name[i], b = pre[i];
+        if (!a)
+            return 0;
+        if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+        if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+        if (a != b)
+            return 0;
+    }
+    return 1;
+}
+
+#define MAX_MATCH 40
+static char matches[MAX_MATCH][34];
+static int nmatch;
+
+static void add_match(const char* s, int is_dir) {
+    if (nmatch >= MAX_MATCH)
+        return;
+    for (int i = 0; i < nmatch; i++)
+        if (str_eq(matches[i], s))
+            return;
+    int k = 0;
+    for (; s[k] && k < 31; k++)
+        matches[nmatch][k] = s[k];
+    if (is_dir)
+        matches[nmatch][k++] = '/';
+    matches[nmatch][k] = 0;
+    nmatch++;
+}
+
+static void complete(void) {
+    if (line_pos != line_len)
+        return;
+    int ws = line_len;
+    while (ws > 0 && line[ws - 1] != ' ' && line[ws - 1] != '|' && line[ws - 1] != '<' && line[ws - 1] != '>')
+        ws--;
+    int first = 1;                              // первое слово стадии — команда
+    for (int i = ws - 1; i >= 0; i--) {
+        if (line[i] == '|')
+            break;
+        if (line[i] != ' ') {
+            first = 0;
+            break;
+        }
+    }
+    char word[LINE_MAX];
+    int wl = line_len - ws;
+    for (int i = 0; i < wl; i++)
+        word[i] = line[ws + i];
+    word[wl] = 0;
+
+    // разделить на каталог и префикс имени
+    int slash = -1;
+    for (int i = 0; i < wl; i++)
+        if (word[i] == '/')
+            slash = i;
+    const char* pre = word + slash + 1;
+    int pl = wl - slash - 1;
+    nmatch = 0;
+
+    if (first && slash < 0) {                   // команды: встроенные и /BIN
+        for (int i = 0; builtin_names[i]; i++)
+            if (ci_prefix(builtin_names[i], pre, pl))
+                add_match(builtin_names[i], 0);
+        int bin = fs_resolve("/BIN", FS_ROOT);
+        struct fs_dirent de;
+        int it = 0;
+        while (bin >= 0 && fs_dir_next(bin, &it, &de)) {
+            int n = (int)str_len(de.name);
+            if (n > 4 && str_eq(de.name + n - 4, ".ELF") && ci_prefix(de.name, pre, pl)) {
+                char lower_name[32];
+                for (int k = 0; k < n - 4; k++)
+                    lower_name[k] = (de.name[k] >= 'A' && de.name[k] <= 'Z') ? (char)(de.name[k] + 32) : de.name[k];
+                lower_name[n - 4] = 0;
+                add_match(lower_name, 0);
+            }
+        }
+    } else {                                    // пути
+        char dirpath[LINE_MAX];
+        if (slash < 0) {
+            dirpath[0] = '.';
+            dirpath[1] = 0;
+        } else if (slash == 0) {
+            dirpath[0] = '/';
+            dirpath[1] = 0;
+        } else {
+            for (int i = 0; i < slash; i++)
+                dirpath[i] = word[i];
+            dirpath[slash] = 0;
+        }
+        int d = fs_resolve(dirpath, cwd);
+        if ((d >= 0 || d == FS_ROOT) && fs_is_dir(d)) {
+            struct fs_dirent de;
+            int it = 0;
+            while (fs_dir_next(d, &it, &de))
+                if (ci_prefix(de.name, pre, pl))
+                    add_match(de.name, (int)de.is_dir);
+        }
+    }
+    if (nmatch == 0)
+        return;
+
+    // общий префикс совпадений (без учёта регистра)
+    int common = (int)str_len(matches[0]);
+    for (int i = 1; i < nmatch; i++) {
+        int k = 0;
+        while (k < common && matches[i][k] && ci_prefix(matches[i] + k, matches[0] + k, 1))
+            k++;
+        common = k;
+    }
+    if (common > pl || nmatch == 1) {
+        // заменить префикс на совпадение (регистр — как в ФС) и перерисовать
+        int from = ws + slash + 1;
+        move_cursor(from);
+        line_len = from;
+        for (int i = 0; i < common && line_len < LINE_MAX - 2; i++)
+            line[line_len++] = matches[0][i];
+        if (nmatch == 1 && matches[0][common - 1] != '/' && line_len < LINE_MAX - 2)
+            line[line_len++] = ' ';
+        redraw_from(from);                      // line_pos == from
+        move_cursor(line_len);
+        return;
+    }
+    // несколько вариантов — показать
+    vga_put_char('\n', ATTR_TEXT);
+    for (int i = 0; i < nmatch; i++) {
+        vga_print(matches[i], ATTR_HI);
+        vga_print("  ", ATTR_TEXT);
+    }
+    vga_put_char('\n', ATTR_TEXT);
+    prompt();
+    u8 attr = vga_attr(input_attr, VGA_BLACK);
+    for (int i = 0; i < line_len; i++)
+        vga_put_char(line[i], attr);
+    drawn_len = line_pos = line_len;
+}
+
+// --- ввод ---
+
+void shell_init(void) {
+    line_len = line_pos = 0;
+    prompt();
+}
+
+static void submit(void) {
+    move_cursor(line_len);
+    vga_put_char('\n', vga_attr(input_attr, VGA_BLACK));
+    line[line_len] = 0;
+    history_add(line);
+    hist_pos = hist_count;
+    char cmd[LINE_MAX];
+    for (int i = 0; i <= line_len; i++)
+        cmd[i] = line[i];
+    line_len = line_pos = drawn_len = 0;
+    execute(cmd);
+    if (!fg_count)
+        prompt();
+}
+
+void shell_on_char(char c) {
+    if (c == '\n')
+        submit();
+    else if (c == '\b') {
+        if (line_pos > 0)
+            delete_at(line_pos - 1);
+    } else if (c >= 32 && c < 127) {
+        insert_char(c);
+    }
+}
+
+static void shell_key(u8 k) {
+    switch (k) {
+    case KEY_LEFT:  if (line_pos > 0) move_cursor(line_pos - 1); break;
+    case KEY_RIGHT: if (line_pos < line_len) move_cursor(line_pos + 1); break;
+    case KEY_HOME:  move_cursor(0); break;
+    case KEY_END:   move_cursor(line_len); break;
+    case KEY_DEL:   delete_at(line_pos); break;
+    case KEY_TAB:   complete(); break;
+    case KEY_UP:
+        if (hist_pos > 0 && hist_pos > hist_count - HIST_MAX) {
+            hist_pos--;
+            set_line(history[hist_pos % HIST_MAX]);
+        }
+        break;
+    case KEY_DOWN:
+        if (hist_pos < hist_count) {
+            hist_pos++;
+            set_line(hist_pos == hist_count ? "" : history[hist_pos % HIST_MAX]);
+        }
+        break;
+    default:
+        if (k == '\n' || k == '\b' || (k >= 32 && k < 127))
+            shell_on_char((char)k);
+    }
+}
+
+// --- процесс переднего плана и ввод консоли ---
+
 int shell_is_foreground(int pid) {
-    return pid != 0 && pid == fg_pid;
+    for (int i = 0; i < fg_count; i++)
+        if (pid && fg_pids[i] == pid)
+            return 1;
+    return 0;
 }
 
 // забрать до len байт ввода. Ctrl+D — «конец ввода»: читаем до него,
@@ -112,216 +854,13 @@ int console_input_pending(void) {
     return in_tail != in_head;
 }
 
-static void cmd_run(char* args) {
-    u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
-    u8 err = vga_attr(VGA_LIGHT_RED, VGA_BLACK);
-
-    // разбить строку на слова; '&' в конце — фоновый запуск
-    char* argv[MAX_ARGS + 1];
-    int argc = 0, background = 0;
-    while (*args) {
-        while (*args == ' ')
-            *args++ = 0;
-        if (!*args)
-            break;
-        if (argc == MAX_ARGS) {
-            vga_print("run: too many arguments (max 8)\n", err);
-            return;
-        }
-        argv[argc++] = args;
-        while (*args && *args != ' ')
-            args++;
-    }
-    if (argc > 0 && str_eq(argv[argc - 1], "&")) {
-        background = 1;
-        argc--;
-    }
-    if (argc == 0) {
-        vga_print("usage: run <program> [args...] [&]\n", attr);
-        return;
-    }
-    argv[argc] = 0;
-    const char* name = argv[0];
-
-    int pid = proc_spawn(name, argc, argv);
-    if (pid >= 0 && !background) {
-        fg_pid = pid;                   // приглашение вернётся, когда процесс завершится
-        in_head = in_tail = 0;
-    } else if (pid >= 0) {
-        vga_print("started pid ", attr);
-        vga_print_dec((u32)pid, vga_attr(VGA_YELLOW, VGA_BLACK));
-        vga_print(" (", attr);
-        vga_print(name, attr);
-        vga_print(") in background\n", attr);
-    } else if (pid == -1) {
-        vga_print("run: no such file: ", err);
-        vga_print(name, attr);
-        vga_put_char('\n', attr);
-    } else if (pid == -2) {
-        vga_print("run: not an x86_64 BpOS executable\n", err);
-    } else if (pid == -3) {
-        vga_print("run: out of memory or bad segment\n", err);
-    } else {
-        vga_print("run: too many tasks\n", err);
-    }
-}
-
-static void cmd_kill(const char* arg) {
-    u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
-    u8 err = vga_attr(VGA_LIGHT_RED, VGA_BLACK);
-    int pid = 0;
-    if (!*arg) {
-        vga_print("usage: kill <pid>\n", attr);
-        return;
-    }
-    for (; *arg; arg++) {
-        if (*arg < '0' || *arg > '9' || pid > 100000) {
-            vga_print("kill: bad pid\n", err);
-            return;
-        }
-        pid = pid * 10 + (*arg - '0');
-    }
-    int r = task_kill(pid);
-    if (r == -2)
-        vga_print("kill: pid 0 is the kernel\n", err);
-    else if (r == -1)
-        vga_print("kill: no such process\n", err);
-}
-
-static void cmd_help(void) {
-    u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
-    u8 cmd_attr = vga_attr(VGA_YELLOW, VGA_BLACK);
-    vga_print("commands:\n", attr);
-    vga_print("  help     ", cmd_attr); vga_print("- this list\n", attr);
-    vga_print("  clear    ", cmd_attr); vga_print("- clear screen\n", attr);
-    vga_print("  echo ... ", cmd_attr); vga_print("- print text\n", attr);
-    vga_print("  mem      ", cmd_attr); vga_print("- memory stats\n", attr);
-    vga_print("  memtest  ", cmd_attr); vga_print("- allocator self-test\n", attr);
-    vga_print("  ls       ", cmd_attr); vga_print("- list files (BFS)\n", attr);
-    vga_print("  df       ", cmd_attr); vga_print("- disk usage (BFS)\n", attr);
-    vga_print("  cat ...  ", cmd_attr); vga_print("- print file content\n", attr);
-    vga_print("  touch .. ", cmd_attr); vga_print("- create empty file\n", attr);
-    vga_print("  write .. ", cmd_attr); vga_print("- write text to file\n", attr);
-    vga_print("  rm ...   ", cmd_attr); vga_print("- remove file\n", attr);
-    vga_print("  uptime   ", cmd_attr); vga_print("- time since boot (PIT)\n", attr);
-    vga_print("  sleep N  ", cmd_attr); vga_print("- wait N seconds\n", attr);
-    vga_print("  run P .. ", cmd_attr); vga_print("- run program P with args; & = background\n", attr);
-    vga_print("  ps       ", cmd_attr); vga_print("- list processes\n", attr);
-    vga_print("  kill N   ", cmd_attr); vga_print("- terminate process N\n", attr);
-    vga_print("  gui      ", cmd_attr); vga_print("- graphical shell (QEMU/Bochs BGA)\n", attr);
-    vga_print("  exit     ", cmd_attr); vga_print("- leave graphical shell\n", attr);
-    vga_print("  version  ", cmd_attr); vga_print("- OS version info\n", attr);
-    vga_print("  reboot   ", cmd_attr); vga_print("- restart (via 0x64)\n", attr);
-    vga_print("  halt     ", cmd_attr); vga_print("- stop CPU (cli+hlt)\n", attr);
-}
-
-static void shell_execute(char* cmd) {
-    u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
-
-    while (*cmd == ' ')             // пропускаем пробелы в начале
-        cmd++;
-    if (!*cmd)
-        return;
-
-    if (str_eq(cmd, "help")) {
-        cmd_help();
-    } else if (str_eq(cmd, "clear")) {
-        vga_clear(vga_attr(VGA_LIGHT_GRAY, VGA_BLACK));
-    } else if (str_eq(cmd, "echo")) {
-        vga_print("\n", attr);
-    } else if (str_starts(cmd, "echo ")) {
-        vga_print(cmd + 5, attr);
-        vga_put_char('\n', attr);
-    } else if (str_eq(cmd, "mem")) {
-        mem_print_stats();
-    } else if (str_eq(cmd, "memtest")) {
-        mem_self_test();
-    } else if (str_eq(cmd, "ls")) {
-        fs_list();
-    } else if (str_eq(cmd, "df")) {
-        fs_df();
-    } else if (str_eq(cmd, "cat")) {
-        vga_print("usage: cat <file>\n", attr);
-    } else if (str_starts(cmd, "cat ")) {
-        fs_cat(cmd + 4);
-    } else if (str_eq(cmd, "touch")) {
-        vga_print("usage: touch <file>\n", attr);
-    } else if (str_starts(cmd, "touch ")) {
-        fs_touch(cmd + 6);
-    } else if (str_eq(cmd, "rm")) {
-        vga_print("usage: rm <file>\n", attr);
-    } else if (str_starts(cmd, "rm ")) {
-        fs_rm(cmd + 3);
-    } else if (str_starts(cmd, "write ")) {
-        char* args = cmd + 6;
-        int i = 0;
-        while (args[i] && args[i] != ' ')
-            i++;
-        if (!args[i]) {
-            vga_print("usage: write <file> <text>\n", attr);
-        } else {
-            args[i] = 0;
-            fs_write(args, args + i + 1);
-        }
-    } else if (str_eq(cmd, "run")) {
-        vga_print("usage: run <program> [args...] [&]   (e.g. run CAT.ELF README.TXT)\n", attr);
-    } else if (str_starts(cmd, "run ")) {
-        cmd_run(cmd + 4);
-    } else if (str_eq(cmd, "ps")) {
-        task_ps();
-    } else if (str_eq(cmd, "kill")) {
-        vga_print("usage: kill <pid>\n", attr);
-    } else if (str_starts(cmd, "kill ")) {
-        cmd_kill(cmd + 5);
-    } else if (str_eq(cmd, "gui")) {
-        if (gui_active())
-            vga_print("already in graphical shell\n", attr);
-        else if (gui_start() != 0)
-            vga_print("gui: no Bochs/QEMU BGA video (run QEMU with -vga std)\n",
-                      vga_attr(VGA_LIGHT_RED, VGA_BLACK));
-    } else if (str_eq(cmd, "exit")) {
-        if (gui_active())
-            gui_request_exit();
-        else
-            vga_print("exit: not in graphical shell (use halt/reboot)\n", attr);
-    } else if (str_eq(cmd, "uptime")) {
-        cmd_uptime();
-    } else if (str_eq(cmd, "sleep")) {
-        cmd_sleep("");
-    } else if (str_starts(cmd, "sleep ")) {
-        cmd_sleep(cmd + 6);
-    } else if (str_eq(cmd, "version")) {
-        vga_print("BpOS v2.2 - windows for programs\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
-        vga_print("kernel: x86_64, ring 0/3, preemptive scheduler, int 0x80, ELF, BGA\n", attr);
-    } else if (str_eq(cmd, "reboot")) {
-        vga_print("rebooting...\n", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
-        outb(0x64, 0xFE);           // импульс на контроллере клавиатуры
-        for (;;)
-            __asm__ volatile("hlt");
-    } else if (str_eq(cmd, "halt")) {
-        vga_print("system halted\n", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
-        __asm__ volatile("cli");
-        for (;;)
-            __asm__ volatile("hlt");
-    } else {
-        vga_print("unknown command: ", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
-        vga_print(cmd, attr);
-        vga_put_char('\n', attr);
-    }
-}
-
-void shell_init(void) {
-    line_len = 0;
-    prompt();
-}
-
 // клавиша от консоли (главный цикл kmain или окно «Терминал» в GUI)
 void console_key(u8 c) {
-    u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
-    if (fg_pid) {
+    if (fg_count) {
         if (c == KEY_CTRL('C')) {
-            vga_print("^C\n", attr);
-            task_kill(fg_pid);          // task_reap уберёт и вернёт приглашение
+            vga_print("^C\n", ATTR_TEXT);
+            for (int i = 0; i < fg_count; i++)
+                task_kill(fg_pids[i]);          // task_reap уберёт и вернёт приглашение
             return;
         }
         if (in_head - in_tail < INPUT_SIZE)
@@ -329,58 +868,42 @@ void console_key(u8 c) {
         task_wake_input();
         return;
     }
-    if (c == KEY_CTRL('C')) {           // без программы: бросить набранную строку
-        vga_print("^C\n", attr);
-        line_len = 0;
+    if (c == KEY_CTRL('C')) {                   // без программы: бросить набранную строку
+        move_cursor(line_len);
+        vga_print("^C\n", ATTR_TEXT);
+        line_len = line_pos = drawn_len = 0;
+        hist_pos = hist_count;
         prompt();
         return;
     }
-    if (c == '\n' || c == '\b' || (c >= 32 && c < 127))
-        shell_on_char((char)c);         // стрелки и прочие коды шеллу не нужны
+    shell_key(c);
 }
 
-// процесс открыл окно: терминал ему больше не нужен — вернуть приглашение
-void shell_detach_foreground(int pid) {
-    if (!pid || pid != fg_pid)
-        return;
-    fg_pid = 0;
-    in_head = in_tail = 0;
-    console_newline_if_needed();
-    shell_output_interrupted();
-}
-
-void shell_foreground_exited(void) {
-    fg_pid = 0;
-    in_head = in_tail = 0;
-    vga_ansi_reset();                   // программа могла оставить цвет/скрытый курсор
-    console_newline_if_needed();
-    shell_output_interrupted();         // shell_poll выведет приглашение
-}
-
-void shell_on_char(char c) {
-    u8 attr = vga_attr(input_attr, VGA_BLACK);
-
-    if (c == '\n') {
-        vga_put_char('\n', attr);
-        line[line_len] = 0;
-        shell_execute(line);
-        line_len = 0;
-        if (!fg_pid)
-            prompt();
-    } else if (c == '\b') {
-        if (line_len > 0) {
-            line_len--;
-            vga_backspace();
+static void fg_remove(int pid) {
+    for (int i = 0; i < fg_count; i++)
+        if (fg_pids[i] == pid) {
+            fg_pids[i] = fg_pids[--fg_count];
+            break;
         }
-    } else if (line_len < LINE_MAX - 1) {
-        line[line_len++] = c;
-        vga_put_char(c, attr);
+    if (fg_count == 0) {
+        in_head = in_tail = 0;
+        vga_ansi_reset();                       // программа могла оставить цвет/скрытый курсор
+        console_newline_if_needed();
+        shell_output_interrupted();             // shell_poll выведет приглашение
     }
 }
 
-// --- вывод фоновых процессов поверх приглашения ---
+// процесс открыл окно: терминал ему больше не нужен
+void shell_detach_foreground(int pid) {
+    if (shell_is_foreground(pid))
+        fg_remove(pid);
+}
 
-static volatile int need_prompt = 0;
+void shell_foreground_exited(int pid) {
+    fg_remove(pid);
+}
+
+// --- вывод фоновых процессов поверх приглашения ---
 
 void shell_output_interrupted(void) {
     need_prompt = 1;
@@ -391,18 +914,18 @@ void console_newline_if_needed(void) {
     vga_cursor(&r, &c);
     if (c == 0)
         return;
-    if (line_len == 0 && vga_version() == prompt_version && c == 2) {
+    if (line_len == 0 && vga_version() == prompt_version && c == prompt_len) {
         // на строке только пустое приглашение — стираем его, shell_poll вернёт
-        vga_backspace();
-        vga_backspace();
+        for (int i = 0; i < prompt_len; i++)
+            vga_backspace();
         return;
     }
-    vga_put_char('\n', vga_attr(VGA_LIGHT_GRAY, VGA_BLACK));
+    vga_put_char('\n', ATTR_TEXT);
 }
 
 // когда процесс допечатал строку — вывести приглашение и набранное заново
 void shell_poll(void) {
-    if (!need_prompt || fg_pid)
+    if (!need_prompt || fg_count)
         return;
     int r, c;
     vga_cursor(&r, &c);
@@ -413,4 +936,8 @@ void shell_poll(void) {
     prompt();
     for (int i = 0; i < line_len; i++)
         vga_put_char(line[i], attr);
+    drawn_len = line_len;
+    int want = line_pos;                        // экранный курсор сейчас в конце строки
+    line_pos = line_len;
+    move_cursor(want);
 }

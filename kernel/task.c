@@ -40,6 +40,7 @@ struct task {
     int  exit_code;
     int  reported;          // сообщение о гибели уже напечатано
     u64  brk_base, brk;     // куча процесса: [brk_base, brk), растёт через sbrk
+    int  cwd;               // текущий каталог (индекс записи BFS2, FS_ROOT — корень)
 };
 
 static struct task tasks[MAX_TASKS];
@@ -93,6 +94,8 @@ int task_spawn_user(const char* name, u64 cr3, u64 entry, u64 user_rsp,
     t->exit_code = 0;
     t->reported = 0;
     t->brk_base = t->brk = brk;
+    t->cwd = -1;                        // FS_ROOT; шелл задаёт свой через task_set_cwd
+    fd_init_task(slot);                 // 0/1/2 — консоль; шелл может подменить
 
     // начальный кадр: iretq из него прыгнет в entry в ring 3
     u64 top = ((u64)(uptr)kstack + KSTACK_SIZE) & ~0xFull;
@@ -184,6 +187,21 @@ void task_wake_input(void) {
     for (int i = 1; i < MAX_TASKS; i++)
         if (tasks[i].state == T_WAIT_INPUT)
             tasks[i].state = T_READY;
+}
+
+int task_slot_of_pid(int pid) {
+    for (int i = 1; i < MAX_TASKS; i++)
+        if (tasks[i].state != T_FREE && tasks[i].pid == pid)
+            return i;
+    return -1;
+}
+
+int task_cwd(void) {
+    return tasks[cur].cwd;
+}
+
+void task_set_cwd(int slot, int cwd) {
+    tasks[slot].cwd = cwd;
 }
 
 int task_current_slot(void) {
@@ -287,10 +305,10 @@ void task_reap(void) {
             vga_print("]\n", MSG);
             shell_output_interrupted();
         }
-        file_close_all(i);              // несохранённые файлы теряются
+        fd_close_all(i);                // каналы закрываются, изменённые файлы сохраняются
         appwin_destroy_all(i);          // окна процесса исчезают с экрана
         if (fg)
-            shell_foreground_exited();
+            shell_foreground_exited(t->pid);
         vmm_destroy(t->cr3);
         kfree(t->kstack);
         t->kstack = 0;

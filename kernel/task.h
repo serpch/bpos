@@ -25,6 +25,9 @@ u64  task_wait_input(struct frame* f);  // уснуть до ввода и по�
 void task_wake_input(void);             // пришёл ввод с консоли
 u64  task_sbrk(long incr);              // старый brk или (u64)-1
 int  task_current_slot(void);           // индекс в таблице задач (для fd)
+int  task_slot_of_pid(int pid);         // слот живой задачи или -1
+int  task_cwd(void);                    // текущий каталог текущей задачи
+void task_set_cwd(int slot, int cwd);
 
 // для задачи 0 (шелл, главный цикл)
 void cpu_idle(void);                    // hlt с разрешённым вытеснением задачи 0

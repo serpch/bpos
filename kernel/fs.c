@@ -1,15 +1,17 @@
 // ============================================
-// BpOS — файловая система BFS (BpFS), read-write
+// BpOS — файловая система BFS2 (BpFS с каталогами), read-write
 // Раскладка в образе (bpos.img):
-//   LBA 128: суперблок [magic u32, num_slots u32, total_sectors u32]
-//   LBA 129..134: директория, 64 записи по 48 байт
-//   LBA 135+: данные файлов, по секторам выровнены
-// Каждый файл занимает непрерывный участок секторов. Место для
-// новых данных ищется first-fit в промежутках между файлами
-// (fs_alloc), поэтому после rm и перезаписи секторы сразу
-// переиспользуются, а размер FS (total_sectors) не превышается.
-// Директория и суперблок сохраняются на диск после изменений.
-// Образ FS собирается tools/mkfs.py из каталога fsroot/.
+//   LBA 256: суперблок [magic "BFS2", num_slots u32, total_sectors u32]
+//   LBA 257..280: таблица записей, 256 записей по 48 байт
+//   LBA 281+: данные файлов, по секторам выровнены
+// Запись — файл или каталог: имя (до 31 символа), lba/size данных,
+// parent (индекс записи каталога, FS_ROOT_ID — корень), flags (бит 0 —
+// каталог). Каталоги данных не имеют: дерево задают поля parent.
+// Имена сравниваются без учёта регистра (как в FAT).
+// Каждый файл занимает непрерывный участок секторов; место ищется
+// first-fit в промежутках между файлами (fs_alloc). Файл до 1 МБ,
+// диск читается и пишется кусками по 128 секторов (ata_read/ata_write).
+// Образ FS собирается tools/mkfs.py из каталога build/fsroot/.
 // ============================================
 
 #include "types.h"
@@ -19,63 +21,66 @@
 #include "util.h"
 #include "fs.h"
 
-#define FS_SUPER_LBA 128
-#define FS_DIR_LBA   (FS_SUPER_LBA + 1)
-#define FS_DIR_SECTORS 6
-#define FS_DATA_LBA  (FS_DIR_LBA + FS_DIR_SECTORS)
-#define FS_MAX_FILES 64
-#define FS_MAX_FILE_SECTORS 255     // ata_*_sectors принимает u8 count
-#define FS_LEGACY_FREE 64           // старый образ без total_sectors: запас за последним файлом
-#define FS_MAGIC     0x42465331     // "BFS1"
+#define FS_SUPER_LBA   256
+#define FS_DIR_LBA     (FS_SUPER_LBA + 1)
+#define FS_DIR_SECTORS 24
+#define FS_DATA_LBA    (FS_DIR_LBA + FS_DIR_SECTORS)
+#define FS_MAGIC       0x32534642       // "BFS2"
+#define FS_ROOT_ID     0xFFFFFFFFu
+#define FLAG_DIR       1u
 
 struct fs_entry {
     char name[32];
     u32  lba;
     u32  size;
-    u32  res1;
-    u32  res2;
+    u32  parent;
+    u32  flags;
 };
 
-static struct fs_entry dir[FS_MAX_FILES];
-static int fs_num = -1;             // число слотов; слот свободен, если name[0]==0
+static struct fs_entry dir[FS_MAX_ENTRIES];
+static int fs_num = -1;             // занятая часть таблицы; слот свободен, если name[0]==0
 static u32 fs_total = 0;            // размер FS в секторах, начиная с суперблока
 
 static u32 sectors_of(const struct fs_entry* e) {
     return (e->size + 511) / 512;
 }
 
-// --- первый LBA за последним файлом ---
-static u32 fs_end_lba(void) {
-    u32 end = FS_DATA_LBA;
-    for (int i = 0; i < fs_num; i++) {
-        if (!dir[i].name[0] || dir[i].size == 0)
-            continue;
-        u32 e = dir[i].lba + sectors_of(&dir[i]);
-        if (e > end)
-            end = e;
-    }
-    return end;
+static int is_dir(int i) {
+    return i == FS_ROOT || (i >= 0 && i < fs_num && dir[i].name[0] && (dir[i].flags & FLAG_DIR));
+}
+
+static u32 parent_id(int d) {
+    return d == FS_ROOT ? FS_ROOT_ID : (u32)d;
+}
+
+static char lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+}
+
+static int name_eq(const char* a, const char* b, int blen) {
+    int i = 0;
+    for (; i < blen; i++)
+        if (!a[i] || lower(a[i]) != lower(b[i]))
+            return 0;
+    return a[i] == 0;
 }
 
 int fs_init(void) {
     static u16 sb[256];             // выровнена на 2 байта для insw
-    if (ata_read_sectors(FS_SUPER_LBA, 1, sb) != 0)
+    if (ata_read(FS_SUPER_LBA, 1, sb) != 0)
         return -1;
-    u32 magic = *(u32*)sb;
-    if (magic != FS_MAGIC)
-        return -2;
-    fs_num = *(u32*)(sb + 2);
-    if (fs_num < 0 || fs_num > FS_MAX_FILES)
-        return -3;
-    if (ata_read_sectors(FS_DIR_LBA, FS_DIR_SECTORS, dir) != 0)
-        return -1;
+    if (*(u32*)sb != FS_MAGIC)
+        return -2;                  // не BFS2 (старый образ — пересоберите build.sh)
+    fs_num = (int)*(u32*)(sb + 2);
     fs_total = *(u32*)(sb + 4);
-    if (fs_total <= 1 + FS_DIR_SECTORS)     // старый суперблок без размера
-        fs_total = fs_end_lba() - FS_SUPER_LBA + FS_LEGACY_FREE;
+    if (fs_num < 0 || fs_num > FS_MAX_ENTRIES || fs_total <= 1 + FS_DIR_SECTORS)
+        return -3;
+    if (ata_read(FS_DIR_LBA, FS_DIR_SECTORS, dir) != 0)
+        return -1;
     return 0;
 }
 
-// --- сохраняем суперблок и директорию на диск ---
+// --- сохраняем суперблок и таблицу записей на диск ---
 static int fs_persist(void) {
     static u16 sb[256];
     for (int i = 0; i < 256; i++)
@@ -83,17 +88,15 @@ static int fs_persist(void) {
     *(u32*)sb = FS_MAGIC;
     *(u32*)(sb + 2) = (u32)fs_num;
     *(u32*)(sb + 4) = fs_total;
-    if (ata_write_sectors(FS_SUPER_LBA, 1, sb) != 0)
+    if (ata_write(FS_SUPER_LBA, 1, sb) != 0)
         return -1;
-    return ata_write_sectors(FS_DIR_LBA, FS_DIR_SECTORS, dir);
+    return ata_write(FS_DIR_LBA, FS_DIR_SECTORS, dir);
 }
 
 // --- найти место под count секторов (first-fit) ---
 // skip — файл, чьи старые секторы можно занять (перезапись).
-// Кандидат стартует с начала области данных и сдвигается за конец
-// каждого файла, с которым пересекается, пока пересечений не останется:
-// так находится самый низкий свободный промежуток нужного размера.
-// Возвращает 0, если места нет.
+// Кандидат сдвигается за конец каждого пересекающегося файла, пока
+// пересечений не останется. Возвращает 0, если места нет.
 static u32 fs_alloc(u32 count, const struct fs_entry* skip) {
     u32 cand = FS_DATA_LBA;
     int moved = 1;
@@ -115,103 +118,125 @@ static u32 fs_alloc(u32 count, const struct fs_entry* skip) {
     return cand;
 }
 
-static struct fs_entry* fs_find(const char* name) {
+// --- пути ---
+
+static int find_child(int d, const char* name, int len) {
+    u32 p = parent_id(d);
     for (int i = 0; i < fs_num; i++)
-        if (dir[i].name[0] && str_eq(dir[i].name, name))
-            return &dir[i];
-    return (void*)0;
+        if (dir[i].name[0] && dir[i].parent == p && name_eq(dir[i].name, name, len))
+            return i;
+    return FS_E_NOENT;
 }
 
-void fs_list(void) {
-    u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
-    u8 name_attr = vga_attr(VGA_YELLOW, VGA_BLACK);
-    if (fs_num < 0) {
-        vga_print("fs not mounted\n", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
-        return;
-    }
-    int any = 0;
-    for (int i = 0; i < fs_num; i++) {
-        if (!dir[i].name[0])
+// пройти путь; если last_name != 0 — последний компонент не ищется, а
+// возвращается в last_name, результат — каталог-родитель
+static int walk(const char* path, int cwd, char* last_name) {
+    if (fs_num < 0)
+        return FS_E_IO;
+    int cur = (path[0] == '/') ? FS_ROOT : cwd;
+    const char* p = path;
+    for (;;) {
+        while (*p == '/')
+            p++;
+        if (!*p)
+            break;
+        const char* s = p;
+        while (*p && *p != '/')
+            p++;
+        int len = (int)(p - s);
+        const char* rest = p;
+        while (*rest == '/')
+            rest++;
+        int last = (*rest == 0);
+        if (last && last_name) {        // родитель найден — отдаём имя
+            if (len > 31 || (len == 1 && s[0] == '.') || (len == 2 && s[0] == '.' && s[1] == '.'))
+                return FS_E_NAME;
+            for (int i = 0; i < len; i++)
+                last_name[i] = s[i];
+            last_name[len] = 0;
+            return cur;
+        }
+        if (!is_dir(cur))
+            return FS_E_NOTDIR;
+        if (len == 1 && s[0] == '.')
             continue;
-        any = 1;
-        vga_print(dir[i].name, name_attr);
-        vga_print("  ", attr);
-        vga_print_dec(dir[i].size, attr);
-        vga_print(" bytes\n", attr);
+        if (len == 2 && s[0] == '.' && s[1] == '.') {
+            cur = (cur == FS_ROOT || dir[cur].parent == FS_ROOT_ID) ? FS_ROOT : (int)dir[cur].parent;
+            continue;
+        }
+        int next = find_child(cur, s, len);
+        if (next < 0)
+            return FS_E_NOENT;
+        cur = next;
     }
-    if (!any)
-        vga_print("(no files)\n", attr);
-}
-
-int fs_slots(void) {
-    return fs_num < 0 ? 0 : fs_num;
-}
-
-const char* fs_get(int i, u32* size) {
-    if (i < 0 || i >= fs_num || !dir[i].name[0])
-        return (const char*)0;
-    *size = dir[i].size;
-    return dir[i].name;
-}
-
-int fs_exists(const char* name) {
-    return fs_find(name) != (void*)0;
-}
-
-// прочитать файл целиком в kmalloc-буфер (освобождает вызывающий); 0 — ошибка
-void* fs_read(const char* name, u32* size) {
-    struct fs_entry* e = fs_find(name);
-    if (!e || e->size == 0)
-        return (void*)0;
-    u32 sectors = sectors_of(e);
-    if (sectors > FS_MAX_FILE_SECTORS)
-        return (void*)0;
-    char* buf = (char*)kmalloc(sectors * 512);
-    if (!buf)
-        return (void*)0;
-    if (ata_read_sectors(e->lba, (u8)sectors, buf) != 0) {
-        kfree(buf);
-        return (void*)0;
+    if (last_name) {
+        last_name[0] = 0;               // путь вида "/" или "." — имени нет
+        return FS_E_NAME;
     }
-    *size = e->size;
-    return buf;
+    return cur;
 }
 
-void fs_cat(const char* name) {
-    u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
-    struct fs_entry* e = fs_find(name);
-    if (!e) {
-        vga_print("no such file: ", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
-        vga_print(name, attr);
-        vga_put_char('\n', attr);
-        return;
-    }
-    u32 sectors = (e->size + 511) / 512;
-    char* buf = (char*)kmalloc(sectors * 512);
-    if (!buf) {
-        vga_print("out of memory\n", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
-        return;
-    }
-    if (sectors > 0 && ata_read_sectors(e->lba, (u8)sectors, buf) != 0) {
-        vga_print("disk read error\n", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
-        kfree(buf);
-        return;
-    }
-    for (u32 i = 0; i < e->size && buf[i]; i++)
-        vga_put_char(buf[i], attr);
-    vga_put_char('\n', attr);
-    kfree(buf);
+int fs_resolve(const char* path, int cwd) {
+    return walk(path, cwd, 0);
 }
 
-// создать пустой файл
-int fs_create(const char* name) {
-    int len = 0;
-    while (name[len] && len < 32)
-        len++;
-    if (len == 0 || len >= 32)
-        return -1;
-    if (fs_find(name))
-        return -2;
+int fs_is_dir(int id) {
+    return is_dir(id);
+}
+
+// полный путь записи: "/DOCS/A.TXT"
+int fs_path_of(int id, char* buf, int len) {
+    int chain[32], n = 0;
+    while (id != FS_ROOT && id >= 0 && n < 32) {
+        chain[n++] = id;
+        id = dir[id].parent == FS_ROOT_ID ? FS_ROOT : (int)dir[id].parent;
+    }
+    int pos = 0;
+    if (n == 0 && len > 1) {
+        buf[pos++] = '/';
+    }
+    while (n--) {
+        const char* s = dir[chain[n]].name;
+        if (pos + 1 < len)
+            buf[pos++] = '/';
+        for (int i = 0; s[i] && pos + 1 < len; i++)
+            buf[pos++] = s[i];
+    }
+    buf[pos] = 0;
+    return pos;
+}
+
+// перебор каталога: следующая запись с индексом >= *iter; 1 — есть, 0 — конец
+int fs_dir_next(int d, int* iter, struct fs_dirent* out) {
+    u32 p = parent_id(d);
+    for (int i = *iter; i < fs_num; i++) {
+        if (!dir[i].name[0] || dir[i].parent != p)
+            continue;
+        int k = 0;
+        for (; dir[i].name[k] && k < 31; k++)
+            out->name[k] = dir[i].name[k];
+        out->name[k] = 0;
+        out->size = dir[i].size;
+        out->is_dir = (dir[i].flags & FLAG_DIR) ? 1 : 0;
+        *iter = i + 1;
+        return 1;
+    }
+    *iter = fs_num;
+    return 0;
+}
+
+int fs_stat(const char* path, int cwd, u32* size, int* isdir) {
+    int id = fs_resolve(path, cwd);
+    if (id < 0 && id != FS_ROOT)
+        return id;
+    *isdir = is_dir(id);
+    *size = id == FS_ROOT ? 0 : dir[id].size;
+    return 0;
+}
+
+// --- создание записей ---
+
+static int new_entry(int parent, const char* name, u32 flags) {
     int slot = -1;
     for (int i = 0; i < fs_num; i++)
         if (!dir[i].name[0]) {
@@ -219,49 +244,97 @@ int fs_create(const char* name) {
             break;
         }
     if (slot < 0) {
-        if (fs_num >= FS_MAX_FILES)
-            return -3;
+        if (fs_num >= FS_MAX_ENTRIES)
+            return FS_E_FULL;
         slot = fs_num++;
     }
     struct fs_entry* e = &dir[slot];
     for (int i = 0; i < 32; i++)
         e->name[i] = 0;
-    for (int i = 0; i < len; i++)
+    for (int i = 0; name[i] && i < 31; i++)
         e->name[i] = name[i];
-    e->lba  = 0;                        // пустой файл секторов не занимает
+    e->lba = 0;
     e->size = 0;
-    return fs_persist();
+    e->parent = parent_id(parent);
+    e->flags = flags;
+    return slot;
 }
 
-void fs_touch(const char* name) {
-    u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
-    int r = fs_create(name);
-    if (r == 0) {
-        vga_print("created: ", attr);
-        vga_print(name, vga_attr(VGA_YELLOW, VGA_BLACK));
-        vga_put_char('\n', attr);
-    } else if (r == -2) {
-        vga_print("file exists: ", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
-        vga_print(name, attr);
-        vga_put_char('\n', attr);
-    } else {
-        vga_print("cannot create file\n", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
+int fs_mkdir(const char* path, int cwd) {
+    char name[32];
+    int parent = walk(path, cwd, name);
+    if (parent < 0 && parent != FS_ROOT)
+        return parent;
+    if (!is_dir(parent))
+        return FS_E_NOTDIR;
+    if (find_child(parent, name, (int)str_len(name)) >= 0)
+        return FS_E_EXISTS;
+    int id = new_entry(parent, name, FLAG_DIR);
+    if (id < 0)
+        return id;
+    return fs_persist() == 0 ? 0 : FS_E_IO;
+}
+
+int fs_rmdir(const char* path, int cwd) {
+    int id = fs_resolve(path, cwd);
+    if (id == FS_ROOT)
+        return FS_E_NAME;
+    if (id < 0)
+        return id;
+    if (!is_dir(id))
+        return FS_E_NOTDIR;
+    for (int i = 0; i < fs_num; i++)
+        if (dir[i].name[0] && dir[i].parent == (u32)id)
+            return FS_E_NOTEMPTY;
+    dir[id].name[0] = 0;
+    return fs_persist() == 0 ? 0 : FS_E_IO;
+}
+
+// --- файлы ---
+
+int fs_exists(const char* path, int cwd) {
+    int id = fs_resolve(path, cwd);
+    return id >= 0 && !is_dir(id);
+}
+
+// прочитать файл целиком в kmalloc-буфер (освобождает вызывающий); 0 — ошибка.
+// Пустой файл: буфер на 1 байт и *size = 0.
+void* fs_read(const char* path, int cwd, u32* size) {
+    int id = fs_resolve(path, cwd);
+    if (id < 0 || is_dir(id))
+        return (void*)0;
+    struct fs_entry* e = &dir[id];
+    u32 sectors = sectors_of(e);
+    char* buf = (char*)kmalloc(sectors ? sectors * 512 : 1);
+    if (!buf)
+        return (void*)0;
+    if (sectors && ata_read(e->lba, sectors, buf) != 0) {
+        kfree(buf);
+        return (void*)0;
     }
+    *size = e->size;
+    return buf;
 }
 
-// записать len байт data в файл (создать при отсутствии, заменить содержимое).
-// 0 — успех; FS_E_TOO_BIG, FS_E_FULL, FS_E_NAME, FS_E_NOMEM, FS_E_IO — ошибка.
-int fs_store(const char* name, const void* data, u32 len) {
+// записать len байт data в файл (создать при отсутствии, заменить содержимое)
+int fs_store(const char* path, int cwd, const void* data, u32 len) {
     if (fs_num < 0)
         return FS_E_IO;
-    u32 sectors = (len + 511) / 512;
-    if (sectors > FS_MAX_FILE_SECTORS)
+    if (len > FS_MAX_SIZE)
         return FS_E_TOO_BIG;
+    char name[32];
+    int parent = walk(path, cwd, name);
+    if (parent < 0 && parent != FS_ROOT)
+        return parent;
+    if (!is_dir(parent))
+        return FS_E_NOTDIR;
+    int id = find_child(parent, name, (int)str_len(name));
+    if (id >= 0 && is_dir(id))
+        return FS_E_ISDIR;
+    struct fs_entry* e = id >= 0 ? &dir[id] : (void*)0;
 
-    // место ищем среди свободных промежутков; старые секторы
-    // самого файла тоже считаются свободными. Проверяем до
-    // создания записи, чтобы при нехватке места не остался пустой файл.
-    struct fs_entry* e = fs_find(name);
+    // место проверяем до создания записи, чтобы при нехватке не осталось пустого файла
+    u32 sectors = (len + 511) / 512;
     u32 lba = 0;
     if (sectors) {
         lba = fs_alloc(sectors, e);
@@ -269,11 +342,11 @@ int fs_store(const char* name, const void* data, u32 len) {
             return FS_E_FULL;
     }
     if (!e) {
-        if (fs_create(name) != 0)
-            return FS_E_NAME;
-        e = fs_find(name);
+        id = new_entry(parent, name, 0);
+        if (id < 0)
+            return id;
+        e = &dir[id];
     }
-
     if (sectors) {
         char* buf = (char*)kmalloc(sectors * 512);
         if (!buf)
@@ -281,72 +354,191 @@ int fs_store(const char* name, const void* data, u32 len) {
         const char* src = (const char*)data;
         for (u32 i = 0; i < sectors * 512; i++)
             buf[i] = i < len ? src[i] : 0;
-        int rc = ata_write_sectors(lba, (u8)sectors, buf);
+        int rc = ata_write(lba, sectors, buf);
         kfree(buf);
         if (rc != 0)
             return FS_E_IO;
     }
-    e->lba  = lba;
+    e->lba = lba;
     e->size = len;
+    return fs_persist() == 0 ? 0 : FS_E_IO;
+}
+
+int fs_unlink(const char* path, int cwd) {
+    int id = fs_resolve(path, cwd);
+    if (id == FS_ROOT)
+        return FS_E_ISDIR;
+    if (id < 0)
+        return id;
+    if (is_dir(id))
+        return FS_E_ISDIR;
+    dir[id].name[0] = 0;
+    dir[id].size = 0;
+    return fs_persist() == 0 ? 0 : FS_E_IO;
+}
+
+// переименовать/переместить; если new — каталог, перемещаем внутрь под старым именем;
+// существующий файл new заменяется
+int fs_rename(const char* oldp, const char* newp, int cwd) {
+    int id = fs_resolve(oldp, cwd);
+    if (id == FS_ROOT)
+        return FS_E_NAME;
+    if (id < 0)
+        return id;
+    int target = fs_resolve(newp, cwd);
+    int parent;
+    char name[32];
+    if (target == FS_ROOT || (target >= 0 && is_dir(target))) {
+        parent = target;
+        int k = 0;
+        for (; dir[id].name[k]; k++)
+            name[k] = dir[id].name[k];
+        name[k] = 0;
+    } else {
+        parent = walk(newp, cwd, name);
+        if (parent < 0 && parent != FS_ROOT)
+            return parent;
+        if (!is_dir(parent))
+            return FS_E_NOTDIR;
+    }
+    // нельзя переместить каталог внутрь самого себя
+    for (int p = parent; p != FS_ROOT; p = dir[p].parent == FS_ROOT_ID ? FS_ROOT : (int)dir[p].parent)
+        if (p == id)
+            return FS_E_NAME;
+    int existing = find_child(parent, name, (int)str_len(name));
+    if (existing >= 0 && existing != id) {
+        if (is_dir(existing))
+            return FS_E_EXISTS;
+        dir[existing].name[0] = 0;      // заменить файл
+        dir[existing].size = 0;
+    }
+    for (int i = 0; i < 32; i++)
+        dir[id].name[i] = 0;
+    for (int i = 0; name[i] && i < 31; i++)
+        dir[id].name[i] = name[i];
+    dir[id].parent = parent_id(parent);
     return fs_persist() == 0 ? 0 : FS_E_IO;
 }
 
 const char* fs_strerror(int err) {
     switch (err) {
-    case FS_E_TOO_BIG: return "file too large";
-    case FS_E_FULL:    return "disk full";
-    case FS_E_NAME:    return "cannot create file";
-    case FS_E_NOMEM:   return "out of memory";
-    case FS_E_NOENT:   return "no such file";
-    default:           return "disk I/O error";
+    case FS_E_TOO_BIG:  return "file too large";
+    case FS_E_FULL:     return "disk full";
+    case FS_E_NAME:     return "bad name";
+    case FS_E_NOMEM:    return "out of memory";
+    case FS_E_NOENT:    return "no such file or directory";
+    case FS_E_NOTDIR:   return "not a directory";
+    case FS_E_ISDIR:    return "is a directory";
+    case FS_E_NOTEMPTY: return "directory not empty";
+    case FS_E_EXISTS:   return "already exists";
+    default:            return "disk I/O error";
     }
 }
 
-// шелл: write <file> <text>
-void fs_write(const char* name, const char* text) {
+// --- команды шелла ---
+
+static void report(const char* what, const char* path, int rc) {
     u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
-    u32 len = 0;
-    while (text[len])
-        len++;
-    int rc = fs_store(name, text, len);
-    if (rc != 0) {
-        vga_print(fs_strerror(rc), vga_attr(VGA_LIGHT_RED, VGA_BLACK));
+    vga_print(what, vga_attr(VGA_LIGHT_RED, VGA_BLACK));
+    vga_print(": ", attr);
+    vga_print(path, attr);
+    vga_print(": ", attr);
+    vga_print(fs_strerror(rc), attr);
+    vga_put_char('\n', attr);
+}
+
+void fs_list(const char* path, int cwd) {
+    u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
+    u8 name_attr = vga_attr(VGA_YELLOW, VGA_BLACK);
+    u8 dir_attr = vga_attr(VGA_LIGHT_BLUE, VGA_BLACK);
+    int d = fs_resolve(path, cwd);
+    if (d < 0 && d != FS_ROOT) {
+        report("ls", path, d);
+        return;
+    }
+    if (!is_dir(d)) {                   // ls FILE — одна строка
+        vga_print(dir[d].name, name_attr);
+        vga_print("  ", attr);
+        vga_print_dec(dir[d].size, attr);
+        vga_print(" bytes\n", attr);
+        return;
+    }
+    struct fs_dirent de;
+    int it = 0, any = 0;
+    while (fs_dir_next(d, &it, &de)) {
+        any = 1;
+        if (de.is_dir) {
+            vga_print(de.name, dir_attr);
+            vga_print("/\n", dir_attr);
+        } else {
+            vga_print(de.name, name_attr);
+            vga_print("  ", attr);
+            vga_print_dec(de.size, attr);
+            vga_print(" bytes\n", attr);
+        }
+    }
+    if (!any)
+        vga_print("(empty)\n", attr);
+}
+
+void fs_cat(const char* path, int cwd) {
+    u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
+    u32 size = 0;
+    char* buf = (char*)fs_read(path, cwd, &size);
+    if (!buf) {
+        int id = fs_resolve(path, cwd);
+        report("cat", path, id >= 0 || id == FS_ROOT ? FS_E_ISDIR : id);
+        return;
+    }
+    for (u32 i = 0; i < size; i++)
+        vga_put_char(buf[i] ? buf[i] : ' ', attr);
+    if (size && buf[size - 1] != '\n')
         vga_put_char('\n', attr);
+    kfree(buf);
+}
+
+void fs_touch(const char* path, int cwd) {
+    if (fs_exists(path, cwd))
+        return;                         // как в Unix: существующий файл не трогаем
+    int rc = fs_store(path, cwd, "", 0);
+    if (rc != 0)
+        report("touch", path, rc);
+}
+
+void fs_write(const char* path, int cwd, const char* text) {
+    u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
+    u32 len = str_len(text);
+    int rc = fs_store(path, cwd, text, len);
+    if (rc != 0) {
+        report("write", path, rc);
         return;
     }
     vga_print("written ", attr);
     vga_print_dec(len, vga_attr(VGA_YELLOW, VGA_BLACK));
     vga_print(" bytes to ", attr);
-    vga_print(name, vga_attr(VGA_YELLOW, VGA_BLACK));
+    vga_print(path, vga_attr(VGA_YELLOW, VGA_BLACK));
     vga_put_char('\n', attr);
 }
 
-// удалить файл: запись в директории освобождается, его секторы
-// становятся свободным промежутком для fs_alloc (данные не затираем)
-int fs_unlink(const char* name) {
-    struct fs_entry* e = fs_find(name);
-    if (!e)
-        return FS_E_NOENT;
-    e->name[0] = 0;
-    e->size = 0;
-    return fs_persist() == 0 ? 0 : FS_E_IO;
+void fs_rm(const char* path, int cwd) {
+    int rc = fs_unlink(path, cwd);
+    if (rc != 0)
+        report("rm", path, rc);
 }
 
-// шелл: rm <file>
-void fs_rm(const char* name) {
-    u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
-    if (fs_unlink(name) != 0) {
-        vga_print("no such file: ", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
-        vga_print(name, attr);
-        vga_put_char('\n', attr);
-        return;
-    }
-    vga_print("removed: ", attr);
-    vga_print(name, vga_attr(VGA_YELLOW, VGA_BLACK));
-    vga_put_char('\n', attr);
+void fs_mkdir_cmd(const char* path, int cwd) {
+    int rc = fs_mkdir(path, cwd);
+    if (rc != 0)
+        report("mkdir", path, rc);
 }
 
-// статистика: занято/свободно секторов, крупнейший свободный промежуток
+void fs_rmdir_cmd(const char* path, int cwd) {
+    int rc = fs_rmdir(path, cwd);
+    if (rc != 0)
+        report("rmdir", path, rc);
+}
+
+// статистика: файлы/каталоги, занято/свободно, крупнейший свободный промежуток
 void fs_df(void) {
     u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
     u8 num = vga_attr(VGA_YELLOW, VGA_BLACK);
@@ -356,14 +548,16 @@ void fs_df(void) {
     }
     u32 data_total = fs_total - 1 - FS_DIR_SECTORS;
     u32 used = 0;
-    int files = 0;
+    int files = 0, dirs = 0;
     for (int i = 0; i < fs_num; i++)
         if (dir[i].name[0]) {
-            files++;
+            if (dir[i].flags & FLAG_DIR)
+                dirs++;
+            else
+                files++;
             used += sectors_of(&dir[i]);
         }
-    // крупнейший промежуток: самый большой count, для которого fs_alloc находит место
-    u32 lo = 0, hi = data_total;
+    u32 lo = 0, hi = data_total;        // крупнейший промежуток — двоичным поиском по fs_alloc
     while (lo < hi) {
         u32 mid = (lo + hi + 1) / 2;
         if (fs_alloc(mid, (void*)0))
@@ -371,23 +565,21 @@ void fs_df(void) {
         else
             hi = mid - 1;
     }
-    vga_print("BFS: ", attr);
-    vga_print_dec(files, num);
-    vga_print(" files (max ", attr);
-    vga_print_dec(FS_MAX_FILES, attr);
-    vga_print("), sectors used ", attr);
-    vga_print_dec(used, num);
-    vga_print(" of ", attr);
-    vga_print_dec(data_total, num);
-    vga_print(", free ", attr);
-    vga_print_dec(data_total - used, num);
-    vga_print(" (", attr);
+    vga_print("BFS2: ", attr);
+    vga_print_dec((u32)files, num);
+    vga_print(" files, ", attr);
+    vga_print_dec((u32)dirs, num);
+    vga_print(" dirs (max ", attr);
+    vga_print_dec(FS_MAX_ENTRIES, attr);
+    vga_print(" entries), used ", attr);
+    vga_print_dec(used / 2, num);
+    vga_print(" KB of ", attr);
+    vga_print_dec(data_total / 2, num);
+    vga_print(" KB, free ", attr);
     vga_print_dec((data_total - used) / 2, num);
-    vga_print(" KB)\nlargest free extent: ", attr);
-    vga_print_dec(lo, num);
-    vga_print(" sectors, data LBA ", attr);
-    vga_print_dec(FS_DATA_LBA, attr);
-    vga_print("..", attr);
-    vga_print_dec(FS_SUPER_LBA + fs_total - 1, attr);
-    vga_put_char('\n', attr);
+    vga_print(" KB\nlargest free extent: ", attr);
+    vga_print_dec(lo / 2, num);
+    vga_print(" KB, max file ", attr);
+    vga_print_dec(FS_MAX_SIZE / 1024, attr);
+    vga_print(" KB\n", attr);
 }

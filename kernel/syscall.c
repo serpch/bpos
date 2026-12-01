@@ -3,10 +3,15 @@
 // rax — номер, rdi/rsi/rdx — аргументы, результат — в rax (<0 — ошибка).
 //   0 exit(code)              1 write(fd, buf, len)     2 yield()
 //   3 sleep(ms)               4 getpid()                5 uptime() -> тики (100 Гц)
-//   6 read(fd, buf, len)      7 open(name, flags)       8 close(fd)
-//   9 unlink(name)           10 readdir(i, name, size*) 11 sbrk(incr)
+//   6 read(fd, buf, len)      7 open(path, flags)       8 close(fd)
+//   9 unlink(path)           10 readdir(path, iter, dirent*)   11 sbrk(incr)
 //  12 win_create(w, h, title) 13 win_present(id)       14 win_event(ev*, flags)
-//  15 win_destroy(id)
+//  15 win_destroy(id)        16 pipe(fds[2])           17 dup2(old, new)
+//  18 chdir(path)            19 getcwd(buf, len)       20 mkdir(path)
+//  21 rmdir(path)            22 rename(old, new)       23 stat(path, st*)
+//  24 isatty(fd) -> 1, если fd — консоль
+// Пути — относительно текущего каталога процесса (task_cwd).
+// read/write на канале при пустом/полном буфере усыпляют процесс.
 // read(0 | READ_NONBLOCK, ...) не ждёт: 0, если клавиш нет.
 // Выполняются с IF=0 на стеке ядра задачи. Все указатели проверяются
 // по таблицам страниц процесса (user_ptr_ok): ядро и чужая память
@@ -27,11 +32,13 @@ enum {
     SYS_EXIT = 0, SYS_WRITE, SYS_YIELD, SYS_SLEEP, SYS_GETPID, SYS_UPTIME,
     SYS_READ, SYS_OPEN, SYS_CLOSE, SYS_UNLINK, SYS_READDIR, SYS_SBRK,
     SYS_WIN_CREATE, SYS_WIN_PRESENT, SYS_WIN_EVENT, SYS_WIN_DESTROY,
+    SYS_PIPE, SYS_DUP2, SYS_CHDIR, SYS_GETCWD, SYS_MKDIR, SYS_RMDIR, SYS_RENAME, SYS_STAT,
+    SYS_ISATTY,
 };
 
 #define IO_MAX        (64 * 1024)       // за один read/write
 #define READ_NONBLOCK 0x100
-#define NAME_MAX      32
+#define PATH_MAX      128
 
 static u32 last_write_version = 0;
 
@@ -78,23 +85,35 @@ u64 syscall_dispatch(struct frame* f) {
         return task_exit(f, (int)f->rdi);
 
     case SYS_WRITE: {
-        u64 fd = f->rdi, buf = f->rsi, len = f->rdx;
+        int fd = (int)f->rdi;
+        u64 buf = f->rsi, len = f->rdx;
         if (len > IO_MAX || !user_ok(buf, len))
             break;
-        if (fd == 1 || fd == 2)
+        if (fd_type(slot, fd) == FD_CON_OUT) {
             r = console_write((const char*)(uptr)buf, len);
-        else
-            r = file_write(slot, (int)fd, (const u8*)(uptr)buf, len);
+            break;
+        }
+        r = fd_write(slot, fd, (const u8*)(uptr)buf, len);
+        if (r == FD_WOULD_BLOCK)
+            return task_wait_input(f);  // канал полон: уснуть и повторить
         break;
     }
 
     case SYS_READ: {
-        u64 fd = f->rdi & 0xFF, buf = f->rsi, len = f->rdx;
+        int fd = (int)(f->rdi & 0xFF);
+        u64 buf = f->rsi, len = f->rdx;
         int nonblock = (f->rdi & READ_NONBLOCK) != 0;
         if (len > IO_MAX || !user_ok(buf, len))
             break;
-        if (fd != 0) {
-            r = file_read(slot, (int)fd, (u8*)(uptr)buf, len);
+        if (fd_type(slot, fd) != FD_CON_IN) {
+            r = fd_read(slot, fd, (u8*)(uptr)buf, len);
+            if (r == FD_WOULD_BLOCK) {
+                if (nonblock) {
+                    r = 0;
+                    break;
+                }
+                return task_wait_input(f);  // канал пуст: уснуть и повторить
+            }
             break;
         }
         if (!shell_is_foreground(task_current_pid())) {
@@ -113,48 +132,130 @@ u64 syscall_dispatch(struct frame* f) {
     }
 
     case SYS_OPEN: {
-        char name[NAME_MAX];
-        if (copy_user_str(name, f->rdi, NAME_MAX) <= 0)
+        char path[PATH_MAX];
+        if (copy_user_str(path, f->rdi, PATH_MAX) <= 0)
             break;
-        r = file_open(slot, name, (int)f->rsi);
+        r = fd_open(slot, path, task_cwd(), (int)f->rsi);
         break;
     }
 
     case SYS_CLOSE:
-        r = file_close(slot, (int)f->rdi);
+        r = fd_close(slot, (int)f->rdi);
         break;
 
     case SYS_UNLINK: {
-        char name[NAME_MAX];
-        if (copy_user_str(name, f->rdi, NAME_MAX) <= 0)
+        char path[PATH_MAX];
+        if (copy_user_str(path, f->rdi, PATH_MAX) <= 0)
             break;
-        r = fs_unlink(name);
+        r = fs_unlink(path, task_cwd());
         break;
     }
 
     case SYS_READDIR: {
-        // readdir(i, name[32], size*): 1 — файл, 0 — пустой слот, -1 — конец
-        int i = (int)f->rdi;
-        if (i < 0 || i >= fs_slots()) {
-            r = -1;
+        // readdir(path, iter, dirent*): >0 — следующий iter (запись заполнена),
+        // 0 — конец каталога, <0 — ошибка
+        char path[PATH_MAX];
+        if (copy_user_str(path, f->rdi, PATH_MAX) < 0 || !user_ok(f->rdx, sizeof(struct fs_dirent)))
+            break;
+        int d = fs_resolve(path[0] ? path : ".", task_cwd());
+        if (d < 0 && d != FS_ROOT) {
+            r = d;
             break;
         }
-        if (!user_ok(f->rsi, NAME_MAX) || !user_ok(f->rdx, 4))
+        if (!fs_is_dir(d)) {
+            r = FS_E_NOTDIR;
+            break;
+        }
+        int it = (int)f->rsi;
+        struct fs_dirent de;
+        r = fs_dir_next(d, &it, &de) ? it : 0;
+        if (r > 0)
+            *(struct fs_dirent*)(uptr)f->rdx = de;
+        break;
+    }
+
+    case SYS_PIPE: {
+        if (!user_ok(f->rdi, 8))
+            break;
+        int pfd[2];
+        r = fd_pipe(slot, pfd);
+        if (r == 0) {
+            ((int*)(uptr)f->rdi)[0] = pfd[0];
+            ((int*)(uptr)f->rdi)[1] = pfd[1];
+        }
+        break;
+    }
+
+    case SYS_DUP2:
+        r = fd_dup2(slot, (int)f->rdi, (int)f->rsi);
+        break;
+
+    case SYS_CHDIR: {
+        char path[PATH_MAX];
+        if (copy_user_str(path, f->rdi, PATH_MAX) <= 0)
+            break;
+        int d = fs_resolve(path, task_cwd());
+        if (d < 0 && d != FS_ROOT)
+            r = d;
+        else if (!fs_is_dir(d))
+            r = FS_E_NOTDIR;
+        else {
+            task_set_cwd(slot, d);
+            r = 0;
+        }
+        break;
+    }
+
+    case SYS_GETCWD: {
+        u64 len = f->rsi;
+        if (len == 0 || len > PATH_MAX || !user_ok(f->rdi, len))
+            break;
+        char tmp[PATH_MAX];
+        fs_path_of(task_cwd(), tmp, (int)len);
+        char* dst = (char*)(uptr)f->rdi;
+        for (u64 i = 0; i < len; i++) {
+            dst[i] = tmp[i];
+            if (!tmp[i])
+                break;
+        }
+        r = 0;
+        break;
+    }
+
+    case SYS_MKDIR: case SYS_RMDIR: {
+        char path[PATH_MAX];
+        if (copy_user_str(path, f->rdi, PATH_MAX) <= 0)
+            break;
+        r = f->rax == SYS_MKDIR ? fs_mkdir(path, task_cwd()) : fs_rmdir(path, task_cwd());
+        break;
+    }
+
+    case SYS_RENAME: {
+        char a[PATH_MAX], b[PATH_MAX];
+        if (copy_user_str(a, f->rdi, PATH_MAX) <= 0 || copy_user_str(b, f->rsi, PATH_MAX) <= 0)
+            break;
+        r = fs_rename(a, b, task_cwd());
+        break;
+    }
+
+    case SYS_ISATTY: {
+        int t = fd_type(slot, (int)f->rdi);
+        r = (t == FD_CON_IN || t == FD_CON_OUT) ? 1 : 0;
+        break;
+    }
+
+    case SYS_STAT: {
+        // stat(path, {u32 size; u32 is_dir}) -> 0 или <0
+        char path[PATH_MAX];
+        if (copy_user_str(path, f->rdi, PATH_MAX) <= 0 || !user_ok(f->rsi, 8))
             break;
         u32 size = 0;
-        const char* n = fs_get(i, &size);
-        char* dst = (char*)(uptr)f->rsi;
-        if (!n) {
-            dst[0] = 0;
-            r = 0;
-            break;
+        int isdir = 0;
+        r = fs_stat(path, task_cwd(), &size, &isdir);
+        if (r == 0) {
+            ((u32*)(uptr)f->rsi)[0] = size;
+            ((u32*)(uptr)f->rsi)[1] = (u32)isdir;
         }
-        int k = 0;
-        for (; n[k] && k < NAME_MAX - 1; k++)
-            dst[k] = n[k];
-        dst[k] = 0;
-        *(u32*)(uptr)f->rdx = size;
-        r = 1;
         break;
     }
 

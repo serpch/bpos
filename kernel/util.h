@@ -21,4 +21,11 @@ static inline int str_starts(const char* s, const char* prefix) {
     return 1;
 }
 
+static inline unsigned str_len(const char* s) {
+    unsigned n = 0;
+    while (s[n])
+        n++;
+    return n;
+}
+
 #endif

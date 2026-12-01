@@ -10,7 +10,7 @@
 [BITS 16]
 [ORG 0x7C00]
 
-KERNEL_SECTORS  equ 127             ; сколько секторов ядра читать (63.5 КБ, LBA 1..127)
+KERNEL_SECTORS  equ 127             ; секторов за один вызов; ядро — 2 вызова (127 КБ, LBA 1..254)
 KERNEL_ADDR     equ 0x7E00          ; куда грузить ядро (сразу после бутсектора)
 FONT_ADDR       equ 0x1000          ; копия шрифта 8x16 из VGA BIOS (4 КБ)
 
@@ -37,8 +37,16 @@ start:
     cmp bx, 0xAA55
     jne disk_error
 
-    ; --- загрузка ядра: INT 13h AH=42h, LBA 1..127 -> 07E0:0000 ---
-    ; один вызов: 127 секторов = 65024 байта, влезает в сегмент 64 КБ
+    ; --- загрузка ядра: INT 13h AH=42h, два вызова по 127 секторов ---
+    ; LBA 1..127 -> 07E0:0000, LBA 128..254 -> 17C0:0000 (0x7E00 + 65024);
+    ; каждый вызов укладывается в свой сегмент 64 КБ
+    mov si, dap
+    mov ah, 0x42
+    mov dl, [boot_drive]
+    int 0x13
+    jc disk_error
+    mov word [dap_seg], (KERNEL_ADDR + KERNEL_SECTORS * 512) >> 4
+    mov word [dap_lba], 1 + KERNEL_SECTORS
     mov si, dap
     mov ah, 0x42
     mov dl, [boot_drive]
@@ -109,10 +117,12 @@ dap:
     db 0
     dw KERNEL_SECTORS               ; сколько секторов
     dw 0x0000                       ; смещение буфера
+dap_seg:
     dw KERNEL_ADDR >> 4             ; сегмент буфера (0x07E0 -> 0x7E00)
+dap_lba:
     dq 1                            ; стартовый LBA (0 — это мы)
 
-msg_boot     db "BpOS v2.2: bootloader started", 13, 10, 0
+msg_boot     db "BpOS v2.3: bootloader started", 13, 10, 0
 msg_ok       db "Kernel loaded, entering protected mode...", 13, 10, 0
 msg_disk_err db "DISK READ ERROR!", 13, 10, 0
 
