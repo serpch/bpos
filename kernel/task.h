@@ -61,7 +61,9 @@ int  task_catches_intr(int pid);
 void task_set_catch_intr(int pid);
 int  task_cwd_of_pid(int pid);
 int  task_parent_of(int pid);
-int  task_alive(int pid);               // есть и ещё не завершился
+int  task_alive(int pid);
+const char* task_name_of(int pid);      // имя задачи (CLOCK.ELF) или 0
+void task_set_quiet(int pid);           // не сообщать в консоль о завершении (запуск из GUI)               // есть и ещё не завершился
 int  task_poll_expired(u32 ms);         // poll: срок ставится при первом входе; 1 — истёк
 void task_poll_done(void);
 

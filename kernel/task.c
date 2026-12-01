@@ -55,6 +55,7 @@ struct task {
     int  stop_reported;     // родитель уже узнал об остановке (wait WUNTRACED)
     int  restarting;        // кадр перемотан на int 0x80 (ждущий вызов повторится)
     struct mm mm;           // области mmap
+    int  quiet;             // запущен из GUI: о завершении в консоль не сообщать
 };
 
 static struct task tasks[MAX_TASKS];
@@ -123,6 +124,7 @@ int task_spawn_user(const char* name, u64 cr3, u64 entry, u64 user_rsp,
     t->catch_intr = 0;
     t->poll_on = 0;
     t->stopped = t->stop_reported = t->restarting = 0;
+    t->quiet = 0;
     mm_init(&t->mm);
     {
         u8* z = (u8*)&t->sig;
@@ -531,7 +533,7 @@ void task_reap(void) {
             continue;
         if (!t->released) {
             // о детях процессов (spawn) сообщает их родитель, а не консоль
-            if (t->parent)
+            if (t->parent || t->quiet)
                 t->reported = 1;
             if (!t->reported) {
                 console_newline_if_needed();
@@ -716,6 +718,17 @@ void task_set_catch_intr(int pid) {
     int i = task_slot_of_pid(pid);
     if (i >= 0)
         tasks[i].catch_intr = 1;
+}
+
+const char* task_name_of(int pid) {
+    int i = task_slot_of_pid(pid);
+    return i >= 0 ? tasks[i].name : 0;
+}
+
+void task_set_quiet(int pid) {
+    int i = task_slot_of_pid(pid);
+    if (i >= 0)
+        tasks[i].quiet = 1;
 }
 
 int task_alive(int pid) {

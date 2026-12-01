@@ -183,3 +183,10 @@ void appwin_kill_all(void) {
         if (wins[i].used)
             task_kill(wins[i].owner_pid);       // окна уберёт task_reap
 }
+
+// pid владельца окна aw или 0 (Dock: запущена ли программа)
+int appwin_owner(int aw) {
+    if (aw < 0 || aw >= APPWIN_MAX || !wins[aw].used)
+        return 0;
+    return wins[aw].owner_pid;
+}

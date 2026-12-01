@@ -34,5 +34,6 @@ void appwin_post(int aw, const struct win_event* e);
 const u32* appwin_pixels(int aw, int* w, int* h);
 int  appwin_take_dirty(void);           // было ли present с прошлой перерисовки
 void appwin_kill_all(void);             // выход из GUI: завершить владельцев окон
+int  appwin_owner(int aw);              // pid владельца окна или 0
 
 #endif
