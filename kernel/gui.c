@@ -45,6 +45,7 @@ struct window {
     const char* title;
     int visible, minimized;
     int zoomed, sx, sy, sw, sh;         // развёрнуто: сохранённое место
+    int resizable;                      // тянется за правый нижний угол
 };
 
 static struct window wins[WIN_COUNT];
@@ -57,6 +58,7 @@ static int exit_requested = 0;
 static int mx = GFX_W / 2, my = GFX_H / 2;
 static u8  prev_buttons = 0;
 static int drag_win = -1, drag_dx = 0, drag_dy = 0;
+static int resize_win = -1, resize_w = 0, resize_h = 0;    // растягиваем: контур нового размера
 static int dirty = 1;
 static u32 last_sec = 0, last_blink = 0, last_vga = 0, last_frame = 0;
 
@@ -112,10 +114,13 @@ struct dock_item {
 static struct dock_item dock[] = {
     { "Terminal",   "TERM",  0, WIN_TERM, {0, 0, 0, 0, 0}, 0, 0 },
     { "Files",      "FILES", 0, WIN_FILES, {0, 0, 0, 0, 0}, 0, 0 },
+    { "Text Editor", "TEXT",  "/BIN/TEXTEDIT.ELF", -1, {0, 0, 0, 0, 0}, 0, 0 },
+    { "Preview",    "PREVIEW", "/BIN/PREVIEW.ELF", -1, {0, 0, 0, 0, 0}, 0, 0 },
     { "Clock",      "CLOCK", "/BIN/CLOCK.ELF", -1, {0, 0, 0, 0, 0}, 0, 0 },
     { "Calculator", "CALC",  "/BIN/CALC.ELF",  -1, {0, 0, 0, 0, 0}, 0, 0 },
     { "Paint",      "PAINT", "/BIN/PAINT.ELF", -1, {0, 0, 0, 0, 0}, 0, 0 },
     { "Life",       "LIFE",  "/BIN/LIFE.ELF",  -1, {0, 0, 0, 0, 0}, 0, 0 },
+    { "System Monitor", "MONITOR", "/BIN/MONITOR.ELF", -1, {0, 0, 0, 0, 0}, 0, 0 },
     { "About BpOS", "ABOUT", 0, WIN_ABOUT, {0, 0, 0, 0, 0}, 0, 0 },
 };
 #define DOCK_N ((int)(sizeof(dock) / sizeof(dock[0])))
@@ -208,6 +213,7 @@ static void init_windows(void) {
     f->x = GFX_W - f->w - 30;
     f->y = MENU_H + 290;
     f->title = "Files";
+    f->resizable = 1;
     struct window* a = &wins[WIN_ABOUT];
     a->w = 420;
     a->h = 210;
@@ -239,7 +245,16 @@ void gui_app_open(int aw, int w, int h, const char* title) {
     if (win->y < MENU_H) win->y = MENU_H;
     win->title = title;
     win->zoomed = 0;
+    win->resizable = (appwin_flags(aw) & WINF_RESIZABLE) != 0;
     show_window(WIN_APP + aw);
+}
+
+// программа сменила буфер (win_resize): окно подстраивается
+void gui_app_resized(int aw, int w, int h) {
+    struct window* win = &wins[WIN_APP + aw];
+    win->w = w;
+    win->h = h + TITLE_H + BOTTOM;
+    dirty = 1;
 }
 
 void gui_app_close(int aw) {
@@ -275,7 +290,8 @@ static int app_window_of(const char* prog) {
     return -1;
 }
 
-static void launch(const char* path, int cwd) {
+// запустить программу; arg — путь к документу (Файлы: .TXT -> Текст) или 0
+static void launch(const char* path, int cwd, const char* arg) {
     const char* base = path;
     for (const char* p = path; *p; p++)
         if (*p == '/')
@@ -285,8 +301,8 @@ static void launch(const char* path, int cwd) {
     for (; base[k] && base[k] != '.' && k < 15; k++)
         name[k] = (char)(base[k] >= 'A' && base[k] <= 'Z' ? base[k] + 32 : base[k]);
     name[k] = 0;
-    char* argv[2] = { name, 0 };
-    int pid = proc_spawn(path, cwd, 1, argv);
+    char* argv[3] = { name, (char*)arg, 0 };
+    int pid = proc_spawn(path, cwd, arg ? 2 : 1, argv);
     if (pid > 0)
         task_set_quiet(pid);            // из Dock: без «[pid N exited]» в консоли
     klog("gui: launch %s -> pid %d", path, pid);
@@ -433,10 +449,24 @@ static void draw_terminal(int cx, int cy) {
     }
 }
 
-static int is_elf(const char* n) {
-    int k = 0;
+static int has_ext(const char* n, const char* ext) {   // ext — ".ELF"
+    int k = 0, e = 0;
     while (n[k]) k++;
-    return k > 4 && n[k - 4] == '.' && n[k - 3] == 'E' && n[k - 2] == 'L' && n[k - 1] == 'F';
+    while (ext[e]) e++;
+    if (k <= e)
+        return 0;
+    for (int i = 0; i < e; i++) {
+        char c = n[k - e + i];
+        if (c >= 'a' && c <= 'z')
+            c = (char)(c - 32);
+        if (c != ext[i])
+            return 0;
+    }
+    return 1;
+}
+
+static int is_elf(const char* n) {
+    return has_ext(n, ".ELF");
 }
 
 static void draw_files(int cx, int cy, int cw, int ch) {
@@ -582,6 +612,16 @@ static void draw_window(int id, int is_top) {
         draw_about(cx, cy);
     else
         draw_app(id - WIN_APP, cx, cy);
+    if (w->resizable) {                 // уголок: три косые черты
+        int gx = w->x + w->w - 4, gy = w->y + w->h - 3;
+        for (int k = 0; k < 3; k++)
+            for (int t = 0; t <= 3 + k * 3; t++)
+                gfx_blend_rect(gx - t, gy - (3 + k * 3) + t, 1, 1, RGB(120, 120, 128), 160);
+    }
+}
+
+static int in_grip(const struct window* w) {
+    return w->resizable && inside(mx, my, w->x + w->w - 16, w->y + w->h - 16, 18, 18);
 }
 
 static const char* app_name(void) {
@@ -687,28 +727,45 @@ static void draw_menu(void) {
 
 // раскладка Dock: размеры иконок (увеличение под мышью) и их x
 static void dock_layout(int* px, int* pw) {
-    int near = my >= GFX_H - 120 && menu_open == M_NONE;
-    int total = 0;
+    // размеры считаем от центров иконок без увеличения (раскладка не «убегает»),
+    // а растущий Dock раздвигаем вокруг курсора: иконка под мышью остаётся под ней
+    int base_total = DOCK_N * DOCK_BASE + (DOCK_N - 1) * DOCK_GAP;
+    int base_x0 = (GFX_W - base_total) / 2;
+    int near = my >= GFX_H - 120 && menu_open == M_NONE && mx >= base_x0 - 40 &&
+               mx < base_x0 + base_total + 40;
+    int total = 0, before = 0;          // before — ширина слева от курсора
     for (int i = 0; i < DOCK_N; i++) {
         int size = DOCK_BASE;
-        if (near && dock[i].size) {
-            int c = dock[i].x + dock[i].size / 2;
+        int bx = base_x0 + i * (DOCK_BASE + DOCK_GAP);
+        if (near) {
+            int c = bx + DOCK_BASE / 2;
             int d = mx > c ? mx - c : c - mx;
             if (d < 110) {
                 int t = 110 - d;
                 size += (DOCK_MAX - DOCK_BASE) * t * t / (110 * 110);
             }
+            // доля этой ячейки (иконка + промежуток), лежащая левее курсора
+            int cell = DOCK_BASE + DOCK_GAP, grown = size + DOCK_GAP;
+            if (mx >= bx + cell)
+                before += grown;
+            else if (mx > bx)
+                before += grown * (mx - bx) / cell;
         }
         dock[i].size = size;
         total += size + (i ? DOCK_GAP : 0);
     }
     int x = (GFX_W - total) / 2;
+    if (near) {
+        x = mx - before;
+        if (x < 8) x = 8;
+        if (x + total > GFX_W - 8) x = GFX_W - 8 - total;
+    }
+    *pw = total + 2 * 12;
+    *px = x - 12;
     for (int i = 0; i < DOCK_N; i++) {
         dock[i].x = x;
         x += dock[i].size + DOCK_GAP;
     }
-    *pw = total + 2 * 12;
-    *px = (GFX_W - *pw) / 2;
 }
 
 static int dock_running(int i) {
@@ -761,6 +818,14 @@ static void redraw(void) {
     for (int i = 0; i < WIN_COUNT; i++)
         if (wins[zorder[i]].visible)
             draw_window(zorder[i], zorder[i] == top);
+    if (resize_win >= 0) {              // контур будущего размера
+        struct window* w = &wins[resize_win];
+        gfx_round_rect(w->x, w->y, resize_w, resize_h, RADIUS, RGB(10, 110, 230), 40);
+        gfx_blend_rect(w->x, w->y, resize_w, 2, RGB(10, 110, 230), 200);
+        gfx_blend_rect(w->x, w->y + resize_h - 2, resize_w, 2, RGB(10, 110, 230), 200);
+        gfx_blend_rect(w->x, w->y, 2, resize_h, RGB(10, 110, 230), 200);
+        gfx_blend_rect(w->x + resize_w - 2, w->y, 2, resize_h, RGB(10, 110, 230), 200);
+    }
     draw_menubar();
     draw_dock();
     draw_menu();
@@ -967,7 +1032,12 @@ static void files_click(int cx, int cy, int cw) {
             files_sel = -1;
         }
     } else if (is_elf(de.name)) {
-        launch(path, files_dir);
+        launch(path, files_dir, 0);
+    } else if (has_ext(de.name, ".BMP")) {
+        launch("/BIN/PREVIEW.ELF", files_dir, path);
+    } else if (has_ext(de.name, ".TXT") || has_ext(de.name, ".SH") || has_ext(de.name, ".C") ||
+               has_ext(de.name, ".MD") || has_ext(de.name, ".CFG")) {
+        launch("/BIN/TEXTEDIT.ELF", files_dir, path);
     }
 }
 
@@ -985,7 +1055,7 @@ static void dock_click(int i) {
     if (w >= 0)
         show_window(w);
     else
-        launch(d->prog, FS_ROOT);
+        launch(d->prog, FS_ROOT, 0);
 }
 
 static void on_click(void) {
@@ -1022,6 +1092,12 @@ static void on_click(void) {
         if (!w->visible || !inside(mx, my, w->x, w->y, w->w, w->h))
             continue;
         raise_window(id);
+        if (in_grip(w)) {               // правый нижний угол — растягивать
+            resize_win = id;
+            resize_w = w->w;
+            resize_h = w->h;
+            return;
+        }
         if (my < w->y + TITLE_H) {
             for (int b = 0; b < 3; b++)
                 if (inside(mx, my, w->x + 20 + b * 20 - 8, w->y + 6, 16, 16)) {
@@ -1073,6 +1149,18 @@ void gui_handle_event(const struct event* e) {
             on_click();
         } else if (!left) {
             drag_win = -1;
+            if (resize_win >= 0) {      // отпустили угол: применить размер
+                struct window* w = &wins[resize_win];
+                if (resize_win >= WIN_APP) {
+                    struct win_event ev = { WE_RESIZE, 0, resize_w, resize_h - TITLE_H - BOTTOM, 0, 0 };
+                    appwin_post(resize_win - WIN_APP, &ev);
+                } else {
+                    w->w = resize_w;
+                    w->h = resize_h;
+                    w->zoomed = 0;
+                }
+                resize_win = -1;
+            }
             if (was && capture >= 0) {  // отпустили кнопку после нажатия в окне
                 struct window* w = &wins[capture];
                 struct win_event ev = { WE_MOUSE_UP, 0, mx - w->x, my - w->y - TITLE_H, 0, 0 };
@@ -1092,6 +1180,29 @@ void gui_handle_event(const struct event* e) {
                 struct win_event ev = { WE_MOUSE_MOVE, 0, mx - w->x, my - w->y - TITLE_H,
                                         (u32)(e->buttons & 1), 0 };
                 appwin_post(target - WIN_APP, &ev);
+            }
+        }
+        if (left && resize_win >= 0) {
+            struct window* w = &wins[resize_win];
+            int maxw = resize_win >= WIN_APP ? APPWIN_MAX_W : GFX_W - w->x;
+            int maxh = resize_win >= WIN_APP ? APPWIN_MAX_H + TITLE_H + BOTTOM : GFX_H - w->y;
+            resize_w = mx - w->x + 4;
+            resize_h = my - w->y + 4;
+            if (resize_w < 220) resize_w = 220;
+            if (resize_h < 150) resize_h = 150;
+            if (resize_w > maxw) resize_w = maxw;
+            if (resize_h > maxh) resize_h = maxh;
+        }
+        if (e->dz) {                    // колёсико — окну под курсором
+            int under = window_at(mx, my);
+            if (under == WIN_FILES) {
+                files_scroll += e->dz * 3;
+                if (files_scroll < 0)
+                    files_scroll = 0;
+            } else if (under >= WIN_APP) {
+                struct window* w = &wins[under];
+                struct win_event ev = { WE_SCROLL, 0, mx - w->x, e->dz, 0, 0 };
+                appwin_post(under - WIN_APP, &ev);
             }
         }
         if (left && drag_win >= 0) {

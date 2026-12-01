@@ -18,6 +18,14 @@ Programs live in /BIN and run by name:
   forktest, shmdemo, mcat FILE   fork (copy-on-write), shared memory, cat via mmap
   edit F, snake    full-screen editor and game
 
+Desktop (type gui; gui again - back to text mode):
+  textedit [F]     text editor window: Save or Ctrl+S, mouse wheel scrolls
+  preview [F.BMP]  picture viewer (default /DOCS/SUNSET.BMP)
+  monitor          processes, CPU %, memory and network graphs, Quit Process
+  paint, life, calc, clock   paint saves /PAINT.BMP
+  Drag a window's bottom-right corner to resize it. In Files, double-click
+  opens folders, runs .ELF, opens .TXT in the text editor and .BMP in preview.
+
 Pipes and redirection:
   cat DOCS/POEM.TXT | grep the | wc
   sort < DOCS/POEM.TXT > SORTED.TXT

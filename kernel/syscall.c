@@ -20,6 +20,7 @@
 //  43 sysinfo(what, arg, buf, len)  44 sysctl(op)
 //  45 sigaction(sig, handler, flags, restorer)  46 sigreturn()
 //  47 fork()  48 exec(path, argv)  49 mmap(addr, len, prot, flags, fd, off)  50 munmap(addr, len)
+//  51 win_resize(id, w, h)
 //  kill(pid, sig) и wait(..., WUNTRACED) — сигналы (signal.c)
 // Пути — относительно текущего каталога процесса (task_cwd).
 // read/write на канале при пустом/полном буфере усыпляют процесс.
@@ -57,7 +58,7 @@ enum {
     SYS_SPAWN, SYS_WAIT, SYS_KILL, SYS_LISTEN, SYS_ACCEPT,
     SYS_POLL, SYS_OPENPTY, SYS_SETFG, SYS_SYSINFO, SYS_SYSCTL,
     SYS_SIGACTION, SYS_SIGRETURN,
-    SYS_FORK, SYS_EXEC, SYS_MMAP, SYS_MUNMAP,
+    SYS_FORK, SYS_EXEC, SYS_MMAP, SYS_MUNMAP, SYS_WIN_RESIZE,
 };
 
 int proc_spawn(const char* path, int cwd, int argc, char** argv);   // elf.c
@@ -492,6 +493,11 @@ u64 syscall_dispatch(struct frame* f) {
         r = task_munmap(f->rdi);
         break;
 
+    case SYS_WIN_RESIZE:
+        // win_resize(id, w, h): после WE_RESIZE — новый буфер пикселей того же окна
+        r = appwin_resize(slot, current_cr3(), (int)f->rdi, (int)f->rsi, (int)f->rdx);
+        break;
+
     case SYS_LISTEN: {
         void* t = fd_object(slot, (int)f->rdi, FD_TCP);
         r = t ? tcp_listen(t, (u16)f->rsi) : NET_E_INVAL;
@@ -698,11 +704,12 @@ u64 syscall_dispatch(struct frame* f) {
         break;
 
     case SYS_WIN_CREATE: {
-        // win_create(w, h, title) -> id; пиксели по WIN_VADDR(id)
+        // win_create(w, h, title, flags) -> id; пиксели по WIN_VADDR(id); flags в r10
         char title[24];
         if (copy_user_str(title, f->rdx, 24) < 0)
             break;
-        r = appwin_create(slot, task_current_pid(), current_cr3(), (int)f->rdi, (int)f->rsi, title);
+        r = appwin_create(slot, task_current_pid(), current_cr3(), (int)f->rdi, (int)f->rsi, title,
+                          (u32)f->r10);
         if (r >= 0)
             shell_detach_foreground(task_current_pid());    // оконной программе терминал не нужен
         break;

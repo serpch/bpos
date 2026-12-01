@@ -195,6 +195,70 @@ def icon_about(size, bold):
     return finish(img, size)
 
 
+def icon_text(size, mono):
+    img, (x0, y0, x1, y1) = squircle(size, (250, 250, 252), (222, 224, 230))
+    d = ImageDraw.Draw(img)
+    n = size * S
+    d.rounded_rectangle((x0 + n * 0.16, y0 + n * 0.1, x1 - n * 0.16, y1 - n * 0.08), n * 0.03,
+                        fill=(255, 255, 255, 255), outline=(200, 202, 210, 255), width=int(n * 0.01))
+    for k in range(6):
+        y = y0 + n * (0.22 + k * 0.1)
+        x_end = x1 - n * (0.24 if k % 3 != 2 else 0.4)
+        d.line((x0 + n * 0.24, y, x_end, y), fill=(150, 154, 166, 255), width=int(n * 0.022))
+    d.line((x1 - n * 0.3, y0 + n * 0.58, x1 - n * 0.12, y0 + n * 0.3), fill=(255, 159, 10, 255), width=int(n * 0.06))
+    d.line((x1 - n * 0.32, y0 + n * 0.61, x1 - n * 0.29, y0 + n * 0.57), fill=(60, 60, 66, 255), width=int(n * 0.05))
+    return finish(img, size)
+
+
+def icon_monitor(size):
+    img, (x0, y0, x1, y1) = squircle(size, (58, 60, 68), (22, 24, 28))
+    d = ImageDraw.Draw(img)
+    n = size * S
+    gx0, gy0, gx1, gy1 = x0 + n * 0.12, y0 + n * 0.14, x1 - n * 0.12, y1 - n * 0.14
+    d.rounded_rectangle((gx0, gy0, gx1, gy1), n * 0.03, fill=(14, 16, 20, 255))
+    for k in range(1, 4):
+        y = gy0 + (gy1 - gy0) * k / 4
+        d.line((gx0, y, gx1, y), fill=(40, 46, 52, 255), width=int(n * 0.008))
+    pts = [0.7, 0.55, 0.62, 0.3, 0.45, 0.2, 0.38, 0.5, 0.35]
+    xy = [(gx0 + (gx1 - gx0) * i / (len(pts) - 1), gy0 + (gy1 - gy0) * v) for i, v in enumerate(pts)]
+    d.line(xy, fill=(80, 220, 110, 255), width=int(n * 0.03), joint="curve")
+    return finish(img, size)
+
+
+def icon_preview(size):
+    img, (x0, y0, x1, y1) = squircle(size, (240, 244, 250), (206, 214, 228))
+    d = ImageDraw.Draw(img)
+    n = size * S
+    px0, py0, px1, py1 = x0 + n * 0.12, y0 + n * 0.18, x1 - n * 0.12, y1 - n * 0.18
+    d.rounded_rectangle((px0, py0, px1, py1), n * 0.03, fill=(120, 190, 250, 255))
+    d.ellipse((px1 - n * 0.24, py0 + n * 0.07, px1 - n * 0.12, py0 + n * 0.19), fill=(255, 220, 90, 255))
+    d.polygon([(px0, py1), (px0 + n * 0.24, py0 + n * 0.28), (px0 + n * 0.42, py1)], fill=(60, 150, 90, 255))
+    d.polygon([(px0 + n * 0.22, py1), (px0 + n * 0.48, py0 + n * 0.2), (px1, py1)], fill=(40, 120, 76, 255))
+    d.rounded_rectangle((px0, py0, px1, py1), n * 0.03, outline=(255, 255, 255, 255), width=int(n * 0.025))
+    return finish(img, size)
+
+
+def sunset_bmp(path, w=360, h=240):
+    """пример картинки для Просмотра: закат над горами (24-битный BMP)"""
+    import math
+    img = Image.new("RGB", (w, h))
+    d = ImageDraw.Draw(img)
+    for y in range(h):
+        k = y / h
+        top, mid, bot = (40, 48, 110), (240, 120, 90), (255, 200, 120)
+        a, b, t = (top, mid, k / 0.6) if k < 0.6 else (mid, bot, (k - 0.6) / 0.4)
+        d.line([(0, y), (w, y)], fill=tuple(int(a[i] + (b[i] - a[i]) * min(t, 1)) for i in range(3)))
+    d.ellipse((w * 0.56, h * 0.42, w * 0.56 + 70, h * 0.42 + 70), fill=(255, 226, 150))
+    for depth, col in ((0.62, (110, 60, 90)), (0.72, (70, 40, 70)), (0.84, (36, 24, 44))):
+        pts = [(0, h)]
+        for x in range(0, w + 8, 8):
+            y = h * depth - 26 * math.sin(x / (35 + depth * 30) + depth * 9) - 14 * math.sin(x / 13 + depth * 3)
+            pts.append((x, y))
+        pts.append((w, h))
+        d.polygon(pts, fill=col)
+    img.save(path, "BMP")
+
+
 def icon_logo(size, bold):
     """логотип BpOS для строки меню: тёмный скруглённый квадрат с «b»"""
     n = size * S
@@ -286,6 +350,9 @@ def main():
         ("PAINT", icon_paint(64), (0, 0)),
         ("LIFE", icon_life(64), (0, 0)),
         ("ABOUT", icon_about(64, bold), (0, 0)),
+        ("TEXT", icon_text(64, mono), (0, 0)),
+        ("MONITOR", icon_monitor(64), (0, 0)),
+        ("PREVIEW", icon_preview(64), (0, 0)),
         ("LOGO", icon_logo(16, bold), (0, 0)),
         ("SFOLDER", small_folder(16), (0, 0)),
         ("SFILE", small_file(16), (0, 0)),
@@ -303,12 +370,15 @@ def main():
     open(os.path.join(out, "ICONS.BIN"), "wb").write(head + table + data)
 
     # предпросмотр (для README и глаз): все иконки в ряд
-    prev = Image.new("RGBA", (64 * 7 + 16 * 5 + 120, 72), (236, 238, 242, 255))
+    prev = Image.new("RGBA", (64 * 10 + 20 + 16 * 5 + 120, 72), (236, 238, 242, 255))
     x = 4
     for name, img, _ in icons:
         prev.alpha_composite(img.convert("RGBA"), (x, 4))
         x += img.size[0] + 6
     prev.save(os.path.join(fdir, "icons-preview.png"))
+    docs = os.path.join(out, "..", "DOCS")
+    os.makedirs(docs, exist_ok=True)
+    sunset_bmp(os.path.join(docs, "SUNSET.BMP"))
     print("assets:", os.path.getsize(os.path.join(out, "FONTS.BIN")), "bytes of fonts,",
           os.path.getsize(os.path.join(out, "ICONS.BIN")), "bytes of icons")
 

@@ -20,6 +20,7 @@ void event_push(const struct event* e) {
         if (last->type == EV_MOUSE && last->buttons == e->buttons) {
             last->dx = (short)(last->dx + e->dx);
             last->dy = (short)(last->dy + e->dy);
+            last->dz = (signed char)(last->dz + e->dz);
             return;
         }
     }

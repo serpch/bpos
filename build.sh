@@ -38,6 +38,9 @@ for name in $KERNEL_SRC; do
     "$ZIG" cc $ZIGFLAGS -Ikernel -c "kernel/$name.c" -o "build/$name.o"
     KERNEL_OBJ="$KERNEL_OBJ build/$name.o"
 done
+# общий код рисования (common/draw.c) — и в ядро, и в libgui
+"$ZIG" cc $ZIGFLAGS -DDRAW_KERNEL -Ikernel -c common/draw.c -o build/draw.o
+KERNEL_OBJ="$KERNEL_OBJ build/draw.o"
 "$ZIG" cc $ZIGFLAGS -nostdlib -T kernel/link.ld \
     -Wl,--no-gc-sections -Wl,-e,kstart \
     build/kernel_entry.o build/interrupts.o $KERNEL_OBJ \
@@ -60,11 +63,12 @@ printf "$(printf '\\%03o\\%03o' $((KSECT & 255)) $((KSECT >> 8)))" | \
     dd of=build/boot.bin bs=1 seek=508 conv=notrunc status=none
 
 # --- программы пользователя: user/*.c (кроме библиотек libbp.c, gui.c) -> build/user/NAME.ELF ---
-USERFLAGS="-target x86_64-freestanding-none -ffreestanding -fno-stack-protector -fno-builtin -fno-pic -mno-sse -mno-sse2 -mno-mmx -O2"
+USERFLAGS="-Iuser -target x86_64-freestanding-none -ffreestanding -fno-stack-protector -fno-builtin -fno-pic -mno-sse -mno-sse2 -mno-mmx -O2"
 mkdir -p build/user
 "$NASM" -f elf64 user/crt0.asm -o build/user/crt0.o
 "$ZIG" cc $USERFLAGS -c user/libbp.c -o build/user/libbp.o
 "$ZIG" cc $USERFLAGS -c user/gui.c -o build/user/libgui.o
+"$ZIG" cc $USERFLAGS -Iuser -c common/draw.c -o build/user/libdraw.o
 for src in user/*.c; do
     name=$(basename "$src" .c)
     [ "$name" = "libbp" ] && continue
@@ -72,7 +76,7 @@ for src in user/*.c; do
     upper=$(echo "$name" | tr 'a-z' 'A-Z')
     "$ZIG" cc $USERFLAGS -c "$src" -o "build/user/$name.o"
     "$ZIG" cc $USERFLAGS -nostdlib -static -T user/link.ld -Wl,-e,_start -s \
-        build/user/crt0.o build/user/libbp.o build/user/libgui.o "build/user/$name.o" -o "build/user/$upper.ELF"
+        build/user/crt0.o build/user/libbp.o build/user/libgui.o build/user/libdraw.o "build/user/$name.o" -o "build/user/$upper.ELF"
     usize=$(stat -c%s "build/user/$upper.ELF")
     if [ "$usize" -gt $((255 * 512)) ]; then
         echo "program too big for BFS: $upper.ELF ($usize bytes)" >&2

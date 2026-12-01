@@ -15,6 +15,7 @@ struct event {
     u8  buttons;    // бит 0 — левая, бит 1 — правая, бит 2 — средняя
     u8   key;      // код клавиши, см. keys.h
     short dx, dy;
+    signed char dz; // колёсико: + вниз
 };
 
 void event_push(const struct event* e);   // из IRQ (прерывания уже запрещены)

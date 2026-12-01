@@ -1,24 +1,24 @@
 // CALC.ELF — калькулятор: мышью и с клавиатуры (цифры, + - * /, Enter, Backspace, Esc).
-// Целые 64-битные со знаком; деление на ноль — Error.
+// Целые 64-битные со знаком; деление на ноль — Error. Тёмное окно, круглые кнопки:
+// цифры серые, действия оранжевые, верхний ряд светлый.
 #include "gui.h"
 
-#define W 200
-#define H 250
-#define BW 44
-#define BH 34
-#define GAP 4
-#define BX0 6
-#define BY0 62
+#define BTN  50                         // диаметр кнопки
+#define GAP  10
+#define PAD  12
+#define DISP 92                         // высота дисплея
+#define W (PAD * 2 + 4 * BTN + 3 * GAP)
+#define H (DISP + 5 * BTN + 4 * GAP + PAD)
 
 typedef long long i64;
 
 // кнопки: подпись и код действия (символ, как с клавиатуры)
 static const struct { const char* label; char code; int col, row, span; } buttons[] = {
     { "C", 'C', 0, 0, 1 }, { "<-", 'B', 1, 0, 1 }, { "+/-", 'N', 2, 0, 1 }, { "/", '/', 3, 0, 1 },
-    { "7", '7', 0, 1, 1 }, { "8", '8', 1, 1, 1 },  { "9", '9', 2, 1, 1 },    { "*", '*', 3, 1, 1 },
+    { "7", '7', 0, 1, 1 }, { "8", '8', 1, 1, 1 },  { "9", '9', 2, 1, 1 },    { "x", '*', 3, 1, 1 },
     { "4", '4', 0, 2, 1 }, { "5", '5', 1, 2, 1 },  { "6", '6', 2, 2, 1 },    { "-", '-', 3, 2, 1 },
     { "1", '1', 0, 3, 1 }, { "2", '2', 1, 3, 1 },  { "3", '3', 2, 3, 1 },    { "+", '+', 3, 3, 1 },
-    { "0", '0', 0, 4, 2 }, { "=", '=', 2, 4, 2 },
+    { "0", '0', 0, 4, 3 }, { "=", '=', 3, 4, 1 },
 };
 #define NBUTTONS ((int)(sizeof(buttons) / sizeof(buttons[0])))
 
@@ -96,38 +96,45 @@ static void press(char c) {
 }
 
 static void button_rect(int i, int* x, int* y, int* w, int* h) {
-    *x = BX0 + buttons[i].col * (BW + GAP);
-    *y = BY0 + buttons[i].row * (BH + GAP);
-    *w = BW * buttons[i].span + GAP * (buttons[i].span - 1);
-    *h = BH;
+    *x = PAD + buttons[i].col * (BTN + GAP);
+    *y = DISP + buttons[i].row * (BTN + GAP);
+    *w = BTN * buttons[i].span + GAP * (buttons[i].span - 1);
+    *h = BTN;
 }
 
 static void draw(void) {
-    fill_rect(win, 0, 0, W, H, RGB(46, 50, 64));
-    fill_rect(win, 6, 6, W - 12, 48, RGB(214, 230, 200));
-    rect(win, 6, 6, W - 12, 48, RGB(20, 24, 30));
+    struct canvas* c = &win->cv;
+    dr_fill(c, 0, 0, W, H, RGB(30, 30, 32));
     char text[32];
     if (error)
         strcpy(text, "Error");
     else
         fmt(entering ? cur : acc, text);
-    draw_text(win, W - 14 - text_width(text), 30, text, RGB(20, 30, 20), NO_BG);
+    int tw = ui_text_width(text, FONT_BIG);
+    ui_text(win, W - PAD - 6 - tw, DISP - 44, text, RGB(255, 255, 255), FONT_BIG);
     if (op) {
-        char o[2] = { op, 0 };
-        draw_text(win, 12, 10, o, RGB(80, 100, 80), NO_BG);
+        char o[2] = { op == '*' ? 'x' : op, 0 };
+        ui_text(win, PAD + 6, DISP - 40, o, RGB(255, 159, 10), FONT_BOLD);
     }
     for (int i = 0; i < NBUTTONS; i++) {
         int x, y, w, h;
         button_rect(i, &x, &y, &w, &h);
-        char c = buttons[i].code;
-        u32 bg = c >= '0' && c <= '9' ? RGB(230, 232, 238)
-               : c == '=' ? RGB(240, 150, 40) : RGB(170, 176, 192);
+        char k = buttons[i].code;
+        int is_op = k == '/' || k == '*' || k == '-' || k == '+' || k == '=';
+        int top = buttons[i].row == 0 && !is_op;
+        u32 bg = is_op ? RGB(255, 159, 10) : top ? RGB(165, 165, 168) : RGB(62, 62, 66);
+        u32 fg = top ? RGB(20, 20, 22) : RGB(255, 255, 255);
+        if (is_op && op == k && !entering && k != '=') {    // выбранное действие — светлое
+            bg = RGB(255, 255, 255);
+            fg = RGB(255, 159, 10);
+        }
         if (i == pressed)
-            bg = RGB(120, 160, 230);
-        fill_rect(win, x, y, w, h, bg);
-        rect(win, x, y, w, h, RGB(20, 22, 30));
-        const char* l = buttons[i].label;
-        draw_text(win, x + (w - text_width(l)) / 2, y + (h - 16) / 2, l, RGB(20, 22, 30), NO_BG);
+            bg = dr_mix(bg, RGB(255, 255, 255), 90);
+        dr_round_rect(c, x, y, w, h, BTN / 2, bg, 255);
+        ui_rect r = { x, y, w, h };
+        if (buttons[i].span > 1)
+            r.w = BTN;                  // «0» — подпись слева, как у широкой кнопки
+        ui_text_center(win, r, buttons[i].label, fg, FONT_BIG);
     }
     win_present(win);
 }
@@ -142,7 +149,7 @@ static char key_to_code(u32 k) {
 }
 
 int main(void) {
-    win = win_open(W, H, "Calc");
+    win = win_open(W, H, "Calculator");
     if (!win) {
         print("calc: needs the graphical shell, run 'gui' first\n");
         return 1;

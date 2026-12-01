@@ -12,5 +12,6 @@ void gui_tick(void);            // из главного цикла: часы, �
 // окна программ (appwin.c): aw — индекс 0..APPWIN_MAX-1
 void gui_app_open(int aw, int w, int h, const char* title);
 void gui_app_close(int aw);
+void gui_app_resized(int aw, int w, int h);   // буфер программы стал w x h
 
 #endif

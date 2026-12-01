@@ -23,6 +23,7 @@ struct appwin {
     u32  pixels;                        // физический адрес буфера
     u32  pages;
     int  dirty;
+    u32  flags;
     char title[24];
 };
 
@@ -38,7 +39,18 @@ static struct appwin* find(int slot, int id) {
     return 0;
 }
 
-int appwin_create(int slot, int pid, u64 cr3, int w, int h, const char* title) {
+// отобразить буфер окна в процесс по WIN_VADDR(id); 0 или -1 (всё снято)
+static int map_buffer(u64 cr3, int id, u32 buf, u32 pages) {
+    for (u32 p = 0; p < pages; p++)
+        if (vmm_map_shared(cr3, WIN_VADDR(id) + p * 4096ull, buf + p * 4096, 1) != 0) {
+            for (u32 q = 0; q < p; q++)
+                vmm_unmap_shared(cr3, WIN_VADDR(id) + q * 4096ull);
+            return -1;
+        }
+    return 0;
+}
+
+int appwin_create(int slot, int pid, u64 cr3, int w, int h, const char* title, u32 flags) {
     if (!gui_active())
         return -1;                      // окна живут только в графической оболочке
     if (w < 16 || h < 16 || w > APPWIN_MAX_W || h > APPWIN_MAX_H)
@@ -80,6 +92,7 @@ int appwin_create(int slot, int pid, u64 cr3, int w, int h, const char* title) {
     a->pixels = buf;
     a->pages = pages;
     a->dirty = 1;
+    a->flags = flags;
     int n = 0;
     for (; title[n] && n < 23; n++)
         a->title[n] = title[n];
@@ -89,6 +102,40 @@ int appwin_create(int slot, int pid, u64 cr3, int w, int h, const char* title) {
     gui_app_open(aw, w, h, a->title);
     any_dirty = 1;
     return id;
+}
+
+// новый размер: новый буфер (старое содержимое — в левый верхний угол), то же место в процессе
+int appwin_resize(int slot, u64 cr3, int id, int w, int h) {
+    struct appwin* a = find(slot, id);
+    if (!a)
+        return -1;
+    if (w < 16 || h < 16 || w > APPWIN_MAX_W || h > APPWIN_MAX_H)
+        return -2;
+    u32 pages = ((u32)w * (u32)h * 4 + 4095) / 4096;
+    u32 buf = pmm_alloc_pages(pages);
+    if (!buf)
+        return -4;
+    u32* np = (u32*)(uptr)buf;
+    const u32* op = (const u32*)(uptr)a->pixels;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+            np[y * w + x] = (x < a->w && y < a->h) ? op[y * a->w + x] : 0x00ECECEC;
+    for (u32 p = 0; p < a->pages; p++)
+        vmm_unmap_shared(cr3, WIN_VADDR(id) + p * 4096ull);
+    if (map_buffer(cr3, id, buf, pages) != 0) {     // вернуть старый
+        map_buffer(cr3, id, a->pixels, a->pages);
+        pmm_free_pages(buf, pages);
+        return -4;
+    }
+    pmm_free_pages(a->pixels, a->pages);
+    a->pixels = buf;
+    a->pages = pages;
+    a->w = w;
+    a->h = h;
+    a->dirty = 1;
+    any_dirty = 1;
+    gui_app_resized((int)(a - wins), w, h);
+    return 0;
 }
 
 int appwin_present(int slot, int id) {
@@ -189,4 +236,10 @@ int appwin_owner(int aw) {
     if (aw < 0 || aw >= APPWIN_MAX || !wins[aw].used)
         return 0;
     return wins[aw].owner_pid;
+}
+
+int appwin_flags(int aw) {
+    if (aw < 0 || aw >= APPWIN_MAX || !wins[aw].used)
+        return 0;
+    return (int)wins[aw].flags;
 }
