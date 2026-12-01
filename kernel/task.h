@@ -36,6 +36,21 @@ void task_reap(void);                   // убрать завершившиес
 int  task_kill(int pid);                // 0 — убит, -1 — нет такого, -2 — pid 0
 int  task_wait_child(int pid, int* code);   // 0 — завершён, 1 — работает, -1 — не ребёнок
 void task_ps(void);
+
+int  task_catches_intr(int pid);
+void task_set_catch_intr(int pid);
+int  task_cwd_of_pid(int pid);
+int  task_parent_of(int pid);
+int  task_alive(int pid);               // есть и ещё не завершился
+int  task_poll_expired(u32 ms);         // poll: срок ставится при первом входе; 1 — истёк
+void task_poll_done(void);
+
+struct task_info {
+    int  pid, parent, state;
+    u32  ticks, mem;                    // процессорное время (тики), куча (байт)
+    char name[16];
+};
+int  task_info(int slot, struct task_info* o);
 int  task_current_pid(void);
 
 #endif

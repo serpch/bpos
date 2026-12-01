@@ -56,5 +56,6 @@ void fs_rm(const char* path, int cwd);
 void fs_mkdir_cmd(const char* path, int cwd);
 void fs_rmdir_cmd(const char* path, int cwd);
 void fs_df(void);
+int  fs_info(u32 out[7]);              // файлы, каталоги, макс. записей, КБ занято, всего, крупнейший, макс. файл
 
 #endif

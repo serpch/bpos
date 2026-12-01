@@ -47,6 +47,11 @@ typedef unsigned char      u8;
 #define SYS_KILL    37
 #define SYS_LISTEN  38
 #define SYS_ACCEPT  39
+#define SYS_POLL    40
+#define SYS_OPENPTY 41
+#define SYS_SETFG   42
+#define SYS_SYSINFO 43
+#define SYS_SYSCTL  44
 
 #define STDIN  0
 #define STDOUT 1
@@ -97,7 +102,7 @@ void  format_date(u32 t, char out[20]); // "YYYY-MM-DD HH:MM:SS"
 // Адреса IPv4 — u32 в порядке хоста: 10.0.2.2 = 0x0A000202.
 #define SOCK_TCP 1
 #define SOCK_UDP 2
-#define EAGAIN_ (-100)                  // read с READ_NONBLOCK: данных пока нет
+#define EAGAIN_ (-100)                  // read с READ_NONBLOCK: данных пока нет (и на терминале)
 #define NET_E_TIMEOUT (-20)
 #define NET_E_REFUSED (-21)
 #define NET_E_RESET   (-22)
@@ -132,6 +137,43 @@ int   accept(int fd, u32* ip, u32* port);   // ждёт соединения -> 
 int   spawn(const char* path, char** argv, const int fds[3]);   // pid или <0
 int   wait(int pid, int* status, int flags);    // 0, EAGAIN_ (WNOHANG, жив), <0 — не ребёнок
 int   kill(int pid);
+
+// poll: ждать, пока один из дескрипторов будет готов; -> число готовых, 0 — срок
+// вышел (timeout_ms < 0 — ждать всегда, 0 — только проверить)
+#define POLLIN   1                      // можно читать (данные, конец потока, соединение для accept)
+#define POLLOUT  2                      // можно писать
+#define POLLHUP  4                      // другая сторона закрыла
+#define POLLNVAL 8                      // нет такого дескриптора
+typedef struct {
+    int   fd;
+    short events, revents;
+} pollfd;
+int   poll(pollfd* fds, int n, int timeout_ms);
+
+// терминалы: openpty -> fds[0] мастер (его пишет и читает сервер), fds[1] — подчинённый
+// (stdin/stdout программы). setfg(fd, pids, n) — группа переднего плана терминала:
+// только она читает ввод, Ctrl+C убивает её; setfg(fd, 0, 0) — «Ctrl+C мне байтом 3» (шелл)
+int   openpty(int fds[2]);
+int   setfg(int fd, const int* pids, int n);
+
+// сведения о системе (ps, mem, df, dmesg, version)
+#define SI_PROC    1                    // arg — слот: 0 — есть, -1 — пусто, -2 — конец
+#define SI_MEM     2                    // u32[3]: страниц всего, свободно, размер страницы
+#define SI_DISK    3                    // u32[7]: файлов, каталогов, макс. записей, КБ занято, всего,
+                                        //         крупнейший промежуток, макс. файл (КБ)
+#define SI_KLOG    4                    // arg — позиция; -> байт скопировано, 0 — конец
+#define SI_VERSION 5
+typedef struct {
+    int  pid, parent, state;            // state: 1 ready, 2 run, 3 sleep, 4 zombie, 5 input
+    u32  ticks, mem;                    // процессорное время (тики), куча (байт)
+    char name[16];
+} proc_info;
+long  sysinfo(int what, u64 arg, void* buf, u64 len);
+#define SYSCTL_REBOOT 1
+#define SYSCTL_HALT   2
+#define SYSCTL_GUI    3                 // рабочий стол: включить / выключить
+#define SYSCTL_DHCP   4
+int   sysctl(int op);
 int   pipe(int fds[2]);
 int   dup2(int oldfd, int newfd);
 int   chdir(const char* path);

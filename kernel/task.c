@@ -26,6 +26,7 @@
 #include "file.h"
 #include "appwin.h"
 #include "klog.h"
+#include "tty.h"
 
 #define KSTACK_SIZE (16 * 1024)
 
@@ -44,6 +45,9 @@ struct task {
     int  cwd;               // текущий каталог (индекс записи BFS2, FS_ROOT — корень)
     int  parent;            // pid создателя: 0 — шелл ядра, иначе процесс (spawn)
     int  released;          // зомби: память и дескрипторы уже освобождены, ждёт wait
+    int  catch_intr;        // Ctrl+C на терминале — байтом 3, а не kill (шелл)
+    int  poll_on;           // poll ждёт со сроком poll_deadline
+    u32  poll_deadline;
 };
 
 static struct task tasks[MAX_TASKS];
@@ -100,6 +104,8 @@ int task_spawn_user(const char* name, u64 cr3, u64 entry, u64 user_rsp,
     t->cwd = -1;                        // FS_ROOT; шелл задаёт свой через task_set_cwd
     t->parent = tasks[cur].pid;         // шелл (0) или процесс, вызвавший spawn
     t->released = 0;
+    t->catch_intr = 0;
+    t->poll_on = 0;
     fd_init_task(slot);                 // 0/1/2 — консоль; шелл может подменить
 
     // начальный кадр: iretq из него прыгнет в entry в ring 3
@@ -130,7 +136,9 @@ static u64 schedule(struct frame* f) {
 
     u32 now = pit_ticks();
     for (int i = 0; i < MAX_TASKS; i++)
-        if (tasks[i].state == T_SLEEPING && (int)(now - tasks[i].wake_tick) >= 0)
+        if ((tasks[i].state == T_SLEEPING ||
+             (tasks[i].state == T_WAIT_INPUT && tasks[i].poll_on)) &&
+            (int)(now - (tasks[i].state == T_SLEEPING ? tasks[i].wake_tick : tasks[i].poll_deadline)) >= 0)
             tasks[i].state = T_READY;
 
     int next = -1;
@@ -234,6 +242,8 @@ u64 task_exit(struct frame* f, int code) {
         return (u64)(uptr)f;
     tasks[cur].exit_code = code;
     tasks[cur].state = T_ZOMBIE;        // стек и память освободит task_reap()
+    if (tty_task_exited(tasks[cur].pid) && code == 0)
+        tasks[cur].reported = 1;        // штатный выход программы переднего плана — без сообщения
     task_wake_input();                  // родитель может ждать в wait
     return schedule(f);
 }
@@ -267,6 +277,7 @@ u64 task_fault(struct frame* f, const char* what, u64 addr) {
     t->exit_code = -1;
     t->reported = 1;
     t->state = T_ZOMBIE;
+    tty_task_exited(t->pid);
     task_wake_input();
     return schedule(f);
 }
@@ -319,10 +330,8 @@ void task_reap(void) {
         if (t->state != T_ZOMBIE)
             continue;
         if (!t->released) {
-            int fg = shell_is_foreground(t->pid);
-            // процесс переднего плана, завершившийся штатно или по Ctrl+C, — без сообщения;
             // о детях процессов (spawn) сообщает их родитель, а не консоль
-            if ((fg && (t->exit_code == 0 || t->exit_code == -9)) || t->parent)
+            if (t->parent)
                 t->reported = 1;
             if (!t->reported) {
                 console_newline_if_needed();
@@ -343,8 +352,6 @@ void task_reap(void) {
             if (t->exit_code != -1)     // -1 (исключение) уже записан в task_fault
                 klog("proc: pid %d %s exited, code %d", t->pid, t->name, t->exit_code);
             task_release(i);
-            if (fg)
-                shell_foreground_exited(t->pid);
         }
         if (!parent_alive(t->parent))   // код выхода никому не нужен
             t->state = T_FREE;
@@ -380,6 +387,8 @@ int task_kill(int pid) {
             t->exit_code = -9;
             t->reported = 0;
             t->state = T_ZOMBIE;
+            if (tty_task_exited(pid))
+                t->reported = 1;        // Ctrl+C / kill программы переднего плана — без сообщения
             task_wake_input();
             return 0;
         }
@@ -414,4 +423,63 @@ void task_ps(void) {
         vga_print(t->name, attr);
         vga_put_char('\n', attr);
     }
+}
+
+// --- для терминалов, poll и sysinfo ---
+
+int task_catches_intr(int pid) {
+    int i = task_slot_of_pid(pid);
+    return i >= 0 && tasks[i].catch_intr;
+}
+
+void task_set_catch_intr(int pid) {
+    int i = task_slot_of_pid(pid);
+    if (i >= 0)
+        tasks[i].catch_intr = 1;
+}
+
+int task_alive(int pid) {
+    int i = task_slot_of_pid(pid);
+    return i >= 0 && tasks[i].state != T_ZOMBIE;
+}
+
+int task_parent_of(int pid) {
+    int i = task_slot_of_pid(pid);
+    return i >= 0 ? tasks[i].parent : -1;
+}
+
+int task_cwd_of_pid(int pid) {
+    int i = task_slot_of_pid(pid);
+    return i >= 0 ? tasks[i].cwd : -1;
+}
+
+// срок poll: при первом входе ставится; 1 — истёк
+int task_poll_expired(u32 ms) {
+    struct task* t = &tasks[cur];
+    if (!t->poll_on) {
+        t->poll_on = 1;
+        t->poll_deadline = pit_ticks() + (ms * PIT_FREQ + 999) / 1000;
+    }
+    return (int)(pit_ticks() - t->poll_deadline) >= 0;
+}
+
+void task_poll_done(void) {
+    tasks[cur].poll_on = 0;
+}
+
+// сведения о задаче по номеру слота (ps): 0 — есть, -1 — свободен, -2 — конец таблицы
+int task_info(int i, struct task_info* o) {
+    if (i < 0 || i >= MAX_TASKS)
+        return -2;
+    struct task* t = &tasks[i];
+    if (t->state == T_FREE)
+        return -1;
+    o->pid = t->pid;
+    o->parent = t->parent;
+    o->state = t->state;
+    o->ticks = t->ticks;
+    o->mem = (u32)(t->brk - t->brk_base);
+    for (int k = 0; k < 16; k++)
+        o->name[k] = t->name[k];
+    return 0;
 }

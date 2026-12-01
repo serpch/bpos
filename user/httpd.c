@@ -1,21 +1,29 @@
 // httpd [-q] [-p ПОРТ] [КАТАЛОГ] — веб-сервер: отдаёт файлы из КАТАЛОГА
 // (по умолчанию /WWW) по HTTP/1.0. GET и HEAD; "/" — INDEX.HTM или список
-// файлов; /status — страница о системе. Несколько клиентов обслуживаются
-// по очереди: accept и чтение запросов неблокирующие, поэтому молчащее
-// соединение (браузеры открывают их заранее) не держит остальных.
+// файлов; /status — страница о системе. До 8 клиентов одновременно: один
+// вызов poll ждёт слушающий сокет и всех клиентов. Клиент сначала читает
+// запрос (POLLIN), потом получает ответ порциями, когда в сокете есть
+// место (POLLOUT): заголовок и страница — из буфера клиента, файл — по
+// 4 КБ. Медленный или молчащий клиент не задерживает остальных.
 // Журнал запросов — в stderr (-q — без него).
 #include "libbp.h"
 
 #define MAX_CLIENTS 8
 #define REQ_MAX     2048
 #define REQ_TIMEOUT 1000                // тиков (10 с) на то, чтобы прислать запрос
+#define SEND_TIMEOUT 3000               // тиков (30 с) без продвижения отправки
+#define OUT_MAX     9216
 
 struct client {
     int  fd;                            // -1 — свободно
+    int  sending;                       // 0 — читаем запрос, 1 — отправляем ответ
     u32  ip;
     u64  deadline;
     int  len;
     char req[REQ_MAX];
+    char out[OUT_MAX];                  // заголовок, страница или очередная порция файла
+    int  olen, opos;
+    int  file;                          // файл, который ещё досылаем (-1 — нет)
 };
 
 static struct client cl[MAX_CLIENTS];
@@ -23,6 +31,14 @@ static char root[64] = "/WWW";
 static int quiet = 0;
 static u32 served = 0;
 static u64 started;
+static struct client* cur;              // клиент, которому сейчас готовим ответ
+
+// добавить в ответ текущего клиента (отправит главный цикл)
+static void emit(const void* data, u64 n) {
+    const char* d = (const char*)data;
+    for (u64 i = 0; i < n && cur->olen < OUT_MAX; i++)
+        cur->out[cur->olen++] = d[i];
+}
 
 // --- мелочи для строк ---
 
@@ -101,17 +117,17 @@ static void send_head(int fd, int code, const char* type, u32 len) {
                      : code == 405 ? "Method Not Allowed" : "Internal Server Error";
     char h[256];
     int n = snprintf(h, sizeof(h),
-                     "HTTP/1.0 %d %s\r\nServer: BpOS-httpd/3.1\r\nContent-Type: %s\r\n"
+                     "HTTP/1.0 %d %s\r\nServer: BpOS-httpd/3.2\r\nContent-Type: %s\r\n"
                      "Content-Length: %u\r\nConnection: close\r\n\r\n",
                      code, text, type, len);
-    write(fd, h, (u64)n);
+    emit(h, (u64)n);
 }
 
 static void send_page(int fd, int head_only, int code, const char* body) {
     u32 len = (u32)strlen(body);
     send_head(fd, code, "text/html; charset=utf-8", len);
     if (!head_only)
-        write(fd, body, len);
+        emit(body, len);
 }
 
 static void send_error(int fd, int head_only, int code, const char* what) {
@@ -193,19 +209,18 @@ static int send_file(int fd, int head_only, const char* path, u32 size) {
     if (f < 0)
         return -1;
     send_head(fd, 200, content_type(path), size);
-    if (!head_only) {
-        static char buf[4096];
-        long n;
-        while ((n = read(f, buf, sizeof(buf))) > 0)
-            if (write(fd, buf, (u64)n) < 0)
-                break;                  // клиент ушёл
-    }
-    close(f);
+    if (head_only)
+        close(f);
+    else
+        cur->file = f;                  // тело — порциями из главного цикла
     return 0;
 }
 
 // разобрать запрос и ответить
 static void serve(struct client* c) {
+    cur = c;
+    c->olen = c->opos = 0;
+    c->file = -1;
     char* r = c->req;
     char* sp1 = r;
     while (*sp1 && *sp1 != ' ') sp1++;
@@ -255,7 +270,7 @@ static void serve(struct client* c) {
             snprintf(loc, sizeof(loc), "%s/", url);
             int n = snprintf(h, sizeof(h), "HTTP/1.0 301 Moved Permanently\r\nLocation: %s\r\n"
                              "Content-Length: 0\r\nConnection: close\r\n\r\n", loc);
-            write(c->fd, h, (u64)n);
+            emit(h, (u64)n);
             log_req(c->ip, method, url, 301, 0);
             return;
         }
@@ -323,46 +338,94 @@ int main(int argc, char** argv) {
     ip_format(ni.ip, a);
     fdprintf(STDERR, "httpd: serving %s on http://%s:%u/ (pid %d)\n", root, a, port, getpid());
 
+    static pollfd pf[1 + MAX_CLIENTS];
+    static struct client* who[1 + MAX_CLIENTS];
     for (;;) {
-        int busy = 0;
-        // новые соединения
-        for (;;) {
-            int slot = -1;
-            for (int i = 0; i < MAX_CLIENTS; i++)
-                if (cl[i].fd < 0) { slot = i; break; }
-            if (slot < 0)
-                break;
-            u32 ip, rport;
-            int fd = accept(ls | READ_NONBLOCK, &ip, &rport);
-            if (fd < 0)
-                break;
-            cl[slot].fd = fd;
-            cl[slot].ip = ip;
-            cl[slot].len = 0;
-            cl[slot].deadline = uptime_ticks() + REQ_TIMEOUT;
-            busy = 1;
-        }
-        // запросы
+        int n = 0, free_slot = -1, any = 0;
         for (int i = 0; i < MAX_CLIENTS; i++) {
             struct client* c = &cl[i];
-            if (c->fd < 0)
+            if (c->fd < 0) {
+                if (free_slot < 0)
+                    free_slot = i;
                 continue;
-            long n = read(c->fd | READ_NONBLOCK, c->req + c->len, (u64)(REQ_MAX - 1 - c->len));
-            if (n > 0) {
-                c->len += (int)n;
-                c->req[c->len] = 0;
-                busy = 1;
-                if (request_complete(c) || c->len >= REQ_MAX - 1) {
-                    serve(c);
-                    close(c->fd);
-                    c->fd = -1;
+            }
+            any = 1;
+            pf[n].fd = c->fd;
+            pf[n].events = c->sending ? POLLOUT : POLLIN;
+            who[n++] = c;
+        }
+        if (free_slot >= 0) {           // мест нет — новые ждут в очереди ядра
+            pf[n].fd = ls;
+            pf[n].events = POLLIN;
+            who[n++] = 0;
+        }
+        poll(pf, n, any ? 500 : -1);    // срок — чтобы закрывать молчащих клиентов
+        u64 now = uptime_ticks();
+
+        for (int i = 0; i < n; i++) {
+            struct client* c = who[i];
+            if (!c) {
+                if (!pf[i].revents)
+                    continue;
+                u32 ip, rport;
+                int fd = accept(ls | READ_NONBLOCK, &ip, &rport);
+                if (fd < 0)
+                    continue;
+                c = &cl[free_slot];
+                c->fd = fd;
+                c->ip = ip;
+                c->len = 0;
+                c->sending = 0;
+                c->file = -1;
+                c->deadline = now + REQ_TIMEOUT;
+                continue;
+            }
+            int done = 0;
+            if (!pf[i].revents) {
+                done = now > c->deadline;   // молчит или не принимает
+            } else if (!c->sending) {
+                long r = read(c->fd | READ_NONBLOCK, c->req + c->len, (u64)(REQ_MAX - 1 - c->len));
+                if (r == EAGAIN_)
+                    continue;
+                if (r <= 0) {
+                    done = 1;           // клиент закрыл соединение или ошибка
+                } else {
+                    c->len += (int)r;
+                    c->req[c->len] = 0;
+                    if (request_complete(c) || c->len >= REQ_MAX - 1) {
+                        serve(c);
+                        c->sending = 1;
+                        c->deadline = now + SEND_TIMEOUT;
+                    }
                 }
-            } else if (n != EAGAIN_ || uptime_ticks() > c->deadline) {
-                close(c->fd);           // клиент закрыл соединение, ошибка или молчит
+            } else {
+                if (c->opos == c->olen && c->file >= 0) {   // следующая порция файла
+                    long r = read(c->file, c->out, 4096);
+                    c->olen = r > 0 ? (int)r : 0;
+                    c->opos = 0;
+                    if (r <= 0) {
+                        close(c->file);
+                        c->file = -1;
+                    }
+                }
+                if (c->opos < c->olen) {
+                    long w = write(c->fd, c->out + c->opos, (u64)(c->olen - c->opos));
+                    if (w <= 0)
+                        done = 1;       // клиент ушёл
+                    else {
+                        c->opos += (int)w;
+                        c->deadline = now + SEND_TIMEOUT;
+                    }
+                }
+                if (c->opos == c->olen && c->file < 0)
+                    done = 1;           // всё отправлено
+            }
+            if (done) {
+                if (c->file >= 0)
+                    close(c->file);
+                close(c->fd);           // FIN уйдёт после неотправленных данных
                 c->fd = -1;
             }
         }
-        if (!busy)
-            sleep_ms(10);
     }
 }

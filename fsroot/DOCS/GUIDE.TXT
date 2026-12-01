@@ -1,6 +1,9 @@
 BpOS shell quick guide
 ======================
 
+The shell is a program too: /BIN/SH.ELF. 'exit' returns to the
+kernel shell ("kernel />"), type 'sh' there to start it again.
+
 Programs live in /BIN and run by name:
   ls -l            list files (directories end with /)
   cat FILE...      print files
@@ -8,19 +11,24 @@ Programs live in /BIN and run by name:
   grep -n WORD F   lines containing WORD
   head -n 5 F      first lines;  tail -n 5 F  last lines
   sort F           sorted lines; more F  page by page
-  cp A B, mv A B, rm F..., mkdir D, echo TEXT
+  cp A B, mv A B, rm F..., mkdir D, rmdir D, touch F, echo TEXT
+  ps, mem, df, dmesg, ifconfig   system information
   edit F, snake    full-screen editor and game
 
 Pipes and redirection:
   cat DOCS/POEM.TXT | grep the | wc
   sort < DOCS/POEM.TXT > SORTED.TXT
   echo one more line >> SORTED.TXT
-  run a program in the background with &
+  spin &           run in the background; jobs, kill %1
+  ls; pwd          several commands;  echo $?  last exit code
+  sh /DOCS/DEMO.SH run a script
 
 Directories:
   cd DOCS, cd .., cd /, pwd, mkdir NEW, rmdir NEW
 
 Line editing:
   left/right, Home/End, Delete - edit the line
-  up/down - history, Tab - complete names
-  Ctrl+C - stop the running program
+  up/down - history, Tab - complete names, Ctrl+L - clear screen
+  Ctrl+C - stop the running program (or drop the typed line)
+
+Remote shell: telnetd &   then on the host: telnet localhost 2323

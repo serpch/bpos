@@ -92,6 +92,7 @@ int  udp_recv(void* s, void* buf, u32 len, u32* src_ip, u16* src_port);   // WOU
 int  udp_sendto(void* s, const void* data, u32 len, u32 ip, u16 port);
 void udp_set_peer(void* s, u32 ip, u16 port);
 int  udp_send_connected(void* s, const void* data, u32 len);
+int  udp_poll(void* s);                  // 1 — есть датаграмма, 2 — писать можно
 
 // dhcp.c, dns.c — сервисы ядра поверх UDP
 void dhcp_start(void);
@@ -113,5 +114,6 @@ void  tcp_close(void* c);               // последний дескрипто
 void  tcp_hold(void* c);                // ещё одна ссылка (dup2, spawn)
 int   tcp_listen(void* c, u16 port);    // 0 или NET_E_INUSE / NET_E_INVAL
 void* tcp_accept(void* l, u32* ip, u16* port, int* err);   // соединение или 0 (ждать / *err)
+int   tcp_poll(void* c);                // 1 — читать, 2 — писать, 4 — конец (для poll)
 
 #endif

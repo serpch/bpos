@@ -17,6 +17,7 @@
 #include "mem.h"
 #include "task.h"
 #include "net/net.h"
+#include "tty.h"
 
 #define PIPE_SIZE 4096
 
@@ -159,6 +160,8 @@ static void ref_add(int type, void* obj) {
         tcp_hold(obj);
     else if (type == FD_UDP)
         udp_hold(obj);
+    else if (type == FD_PTY_M || type == FD_PTY_S)
+        pty_hold((struct tty*)obj, type == FD_PTY_M);
 }
 
 static int ref_drop(int type, void* obj) {
@@ -174,6 +177,8 @@ static int ref_drop(int type, void* obj) {
     }
     if (type == FD_PIPE_R || type == FD_PIPE_W)
         pipe_release((struct pipe*)obj, type == FD_PIPE_W);
+    if (type == FD_PTY_M || type == FD_PTY_S)
+        pty_release((struct tty*)obj, type == FD_PTY_M);
     return 0;
 }
 
@@ -233,6 +238,12 @@ long fd_read(int slot, int fd, u8* dst, u64 len) {
         f->pos += (u32)len;
         return (long)len;
     }
+    if (t == FD_CON_IN)
+        return tty_read(tty_console(), task_current_pid(), dst, (u32)len);
+    if (t == FD_PTY_S)
+        return tty_read((struct tty*)fds[slot][fd].obj, task_current_pid(), dst, (u32)len);
+    if (t == FD_PTY_M)
+        return pty_master_read((struct tty*)fds[slot][fd].obj, dst, (u32)len);
     if (t == FD_TCP)
         return tcp_recv(fds[slot][fd].obj, dst, (u32)len);         // NET_WOULD_BLOCK == FD_WOULD_BLOCK
     if (t == FD_UDP)
@@ -265,6 +276,10 @@ long fd_write(int slot, int fd, const u8* src, u64 len) {
         f->dirty = 1;
         return (long)len;
     }
+    if (t == FD_PTY_S)
+        return pty_slave_write((struct tty*)fds[slot][fd].obj, src, (u32)len);
+    if (t == FD_PTY_M)
+        return pty_master_write((struct tty*)fds[slot][fd].obj, src, (u32)len);
     if (t == FD_TCP)
         return tcp_send(fds[slot][fd].obj, src, (u32)len);
     if (t == FD_UDP)
@@ -376,4 +391,83 @@ void fd_close_all(int slot) {
     for (int fd = 0; fd < MAX_FD; fd++)
         if (fds[slot][fd].type != FD_NONE)
             fd_close(slot, fd);
+}
+
+// --- терминалы и poll ---
+
+int fd_openpty(int slot, int out[2]) {
+    int m = free_fd(slot);
+    if (m < 0)
+        return -1;
+    fds[slot][m].type = FD_PTY_M;       // занять, чтобы второй free_fd дал другой номер
+    int s = free_fd(slot);
+    fds[slot][m].type = FD_NONE;
+    if (s < 0)
+        return -1;
+    struct tty* t = pty_open();
+    if (!t)
+        return -1;
+    fds[slot][m].type = FD_PTY_M;
+    fds[slot][m].obj = t;
+    fds[slot][s].type = FD_PTY_S;
+    fds[slot][s].obj = t;
+    out[0] = m;
+    out[1] = s;
+    return 0;
+}
+
+struct tty* fd_tty(int slot, int fd, int* master) {
+    int t = fd_type(slot, fd);
+    *master = t == FD_PTY_M;
+    if (t == FD_CON_IN || t == FD_CON_OUT)
+        return tty_console();
+    if (t == FD_PTY_M || t == FD_PTY_S)
+        return (struct tty*)fds[slot][fd].obj;
+    return 0;
+}
+
+int fd_isatty(int slot, int fd) {
+    int t = fd_type(slot, fd);
+    return t == FD_CON_IN || t == FD_CON_OUT || t == FD_PTY_S;
+}
+
+// готовность дескриптора для poll
+int fd_ready(int slot, int fd) {
+    int t = fd_type(slot, fd);
+    void* o = t != FD_NONE ? fds[slot][fd].obj : 0;
+    switch (t) {
+    case FD_NONE:
+        return -1;
+    case FD_FILE:
+    case FD_CON_OUT:
+        return POLLIN | POLLOUT;
+    case FD_CON_IN:
+        return tty_poll_in(tty_console(), task_current_pid()) ? POLLIN : 0;
+    case FD_PIPE_R: {
+        struct pipe* p = (struct pipe*)o;
+        if (p->head != p->tail)
+            return POLLIN;
+        return p->refs_w > 0 ? 0 : POLLIN | POLLHUP;
+    }
+    case FD_PIPE_W: {
+        struct pipe* p = (struct pipe*)o;
+        if (p->refs_r <= 0)
+            return POLLOUT | POLLHUP;
+        return p->head - p->tail < PIPE_SIZE ? POLLOUT : 0;
+    }
+    case FD_TCP: {
+        int r = tcp_poll(o);
+        return ((r & 1) ? POLLIN : 0) | ((r & 2) ? POLLOUT : 0) | ((r & 4) ? POLLHUP : 0);
+    }
+    case FD_UDP: {
+        int r = udp_poll(o);
+        return ((r & 1) ? POLLIN : 0) | POLLOUT;
+    }
+    case FD_PTY_M:
+    case FD_PTY_S: {
+        int r = pty_poll((struct tty*)o, t == FD_PTY_M, task_current_pid());
+        return ((r & 1) ? POLLIN : 0) | ((r & 2) ? POLLOUT : 0) | ((r & 4) ? POLLHUP : 0);
+    }
+    }
+    return -1;
 }

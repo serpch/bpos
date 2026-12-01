@@ -153,3 +153,9 @@ int udp_send_connected(void* sp, const void* data, u32 len) {
         return NET_E_INVAL;
     return udp_sendto(sp, data, len, s->peer_ip, s->peer_port);
 }
+
+// готовность для poll: 1 — есть датаграмма, 2 — писать можно всегда
+int udp_poll(void* sp) {
+    struct udp_sock* s = (struct udp_sock*)sp;
+    return (s->tail != s->head ? 1 : 0) | 2;
+}

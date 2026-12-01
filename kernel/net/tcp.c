@@ -621,3 +621,29 @@ void tcp_tick(void) {
         timer_start(c);
     }
 }
+
+// готовность для poll: бит 1 — можно читать (данные, конец, ошибка, соединение
+// для accept), 2 — можно писать, 4 — поток закончен (HUP)
+int tcp_poll(void* cp) {
+    struct tcb* c = (struct tcb*)cp;
+    int r = 0;
+    if (c->state == LISTEN) {
+        for (int i = 0; i < TCP_CONNS; i++)
+            if (conns[i].used && conns[i].parent == c && conns[i].state != SYN_RCVD &&
+                conns[i].state != CLOSED)
+                return 1;
+        return 0;
+    }
+    if (!c->started && c->state == CLOSED)
+        return 1 | 2;                   // ни к чему не подключён: вызов сразу вернёт ошибку
+    if (c->rx_len || c->err || c->peer_fin || c->state == CLOSED || c->state == TIME_WAIT)
+        r |= 1;
+    if (c->err || c->peer_fin || c->state == CLOSED || c->state == TIME_WAIT)
+        r |= 4;
+    if (c->state != SYN_SENT && c->state != SYN_RCVD) {
+        if ((c->state != ESTABLISHED && c->state != CLOSE_WAIT) || c->app_closed || c->err ||
+            c->tx_len < RING)
+            r |= 2;
+    }
+    return r;
+}

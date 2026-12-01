@@ -596,3 +596,35 @@ void fs_df(void) {
     vga_print_dec(FS_MAX_SIZE / 1024, attr);
     vga_print(" KB\n", attr);
 }
+
+// df для программ: файлов, каталогов, КБ занято/всего, крупнейший промежуток
+int fs_info(u32 out[7]) {
+    if (fs_num < 0)
+        return -1;
+    u32 data_total = fs_total - 1 - FS_DIR_SECTORS;
+    u32 used = 0, files = 0, dirs = 0;
+    for (int i = 0; i < fs_num; i++)
+        if (dir[i].name[0]) {
+            if (dir[i].flags & FLAG_DIR)
+                dirs++;
+            else
+                files++;
+            used += sectors_of(&dir[i]);
+        }
+    u32 lo = 0, hi = data_total;
+    while (lo < hi) {
+        u32 mid = (lo + hi + 1) / 2;
+        if (fs_alloc(mid, (void*)0))
+            lo = mid;
+        else
+            hi = mid - 1;
+    }
+    out[0] = files;
+    out[1] = dirs;
+    out[2] = FS_MAX_ENTRIES;
+    out[3] = used / 2;
+    out[4] = data_total / 2;
+    out[5] = lo / 2;
+    out[6] = FS_MAX_SIZE / 1024;
+    return 0;
+}

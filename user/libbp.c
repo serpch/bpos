@@ -176,6 +176,26 @@ int kill(int pid) {
     return (int)syscall3(SYS_KILL, (u64)pid, 0, 0);
 }
 
+int poll(pollfd* fds, int n, int timeout_ms) {
+    return (int)syscall3(SYS_POLL, (u64)fds, (u64)n, (u64)(long)timeout_ms);
+}
+
+int openpty(int fds[2]) {
+    return (int)syscall3(SYS_OPENPTY, (u64)fds, 0, 0);
+}
+
+int setfg(int fd, const int* pids, int n) {
+    return (int)syscall3(SYS_SETFG, (u64)fd, (u64)pids, (u64)n);
+}
+
+long sysinfo(int what, u64 arg, void* buf, u64 len) {
+    return (long)syscall5(SYS_SYSINFO, (u64)what, arg, (u64)buf, len, 0);
+}
+
+int sysctl(int op) {
+    return (int)syscall3(SYS_SYSCTL, (u64)op, 0, 0);
+}
+
 int netinfo(net_info* info) {
     return (int)syscall3(SYS_NETINFO, (u64)info, 0, 0);
 }

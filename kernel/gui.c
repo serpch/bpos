@@ -144,7 +144,7 @@ static void draw_desktop(void) {
     gfx_fill(0, TOPBAR_H - 1, GFX_W, 1, RGB(70, 80, 100));
     gfx_text(10, 4, "BpOS", RGB(120, 220, 120), GFX_TRANSPARENT);
     gfx_text(11, 4, "BpOS", RGB(120, 220, 120), GFX_TRANSPARENT);    // «жирный»
-    gfx_text(54, 4, "v3.1 graphical shell", RGB(170, 175, 190), GFX_TRANSPARENT);
+    gfx_text(54, 4, "v3.2 graphical shell", RGB(170, 175, 190), GFX_TRANSPARENT);
 
     char clock[20];                     // реальное время (RTC): "YYYY-MM-DD HH:MM:SS"
     format_time(time_now(), clock);
@@ -412,6 +412,10 @@ void gui_handle_event(const struct event* e) {
 void gui_tick(void) {
     if (!active)
         return;
+    if (exit_requested) {                       // запрос не от мыши (sysctl из sh)
+        gui_stop();
+        return;
+    }
     u32 t = pit_ticks();
     if (t / PIT_FREQ != last_sec) { last_sec = t / PIT_FREQ; dirty = 1; }
     if (t / 50 != last_blink)     { last_blink = t / 50;     dirty = 1; }

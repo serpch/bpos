@@ -8,6 +8,7 @@
 #include "mem.h"
 #include "fs.h"
 #include "shell.h"
+#include "tty.h"
 #include "pit.h"
 #include "event.h"
 #include "gui.h"
@@ -34,10 +35,10 @@ static void ok(void) {
 void kmain(void) {
     serial_init();                      // журнал в COM1 — с первой строки
     vga_clear(vga_attr(VGA_LIGHT_GRAY, VGA_BLACK));
-    klog("BpOS v3.1 starting, serial log %s", serial_present() ? "on COM1" : "off");
+    klog("BpOS v3.2 starting, serial log %s", serial_present() ? "on COM1" : "off");
 
     vga_print("========================================\n", vga_attr(VGA_DARK_GRAY, VGA_BLACK));
-    vga_print(" BpOS v3.1 - servers\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
+    vga_print(" " BPOS_VERSION "\n",vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
     vga_print("========================================\n\n", vga_attr(VGA_DARK_GRAY, VGA_BLACK));
 
     step("GDT with ring 3 segments + TSS... ");
@@ -103,7 +104,12 @@ void kmain(void) {
     klog("boot complete, shell ready");
     vga_print("BpOS shell. Type 'help' for commands, 'gui' for desktop.\n",
               vga_attr(VGA_LIGHT_GRAY, VGA_BLACK));
-    shell_init();
+    tty_init();
+    // шелл — программа /BIN/SH.ELF; шелл ядра — запасной (после exit или без SH.ELF)
+    if (shell_start_user() != 0) {
+        klog("shell: /BIN/SH.ELF not started, using kernel shell");
+        shell_init();
+    }
 
     // главный цикл задачи 0: драйверы кладут события в очередь из IRQ,
     // здесь они разбираются уже вне контекста прерывания

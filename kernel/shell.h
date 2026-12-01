@@ -6,12 +6,11 @@
 void shell_init(void);
 void shell_on_char(char c);
 
-// клавиша от консоли: шеллу или процессу переднего плана (Ctrl+C его убивает)
+// клавиша от консоли: шеллу ядра или терминалу (tty.c), если есть передний план
 void console_key(u8 c);
-int  console_read(u8* dst, u32 len);    // забрать до len байт ввода (0 — пусто)
-int  console_input_pending(void);
-int  shell_is_foreground(int pid);
-void shell_foreground_exited(int pid);  // из task_reap: процесс группы завершился
+void shell_console_released(void);
+void shell_request_gui(void);           // sysctl: включить/выключить рабочий стол      // из tty.c: передний план консоли опустел
+int  shell_start_user(void);            // запустить /BIN/SH.ELF на переднем плане (при загрузке)
 int  shell_cwd(void);                   // текущий каталог шелла (для окна «Файлы»)
 void shell_detach_foreground(int pid);  // процесс ушёл в окно: шелл снова принимает команды
 

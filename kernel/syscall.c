@@ -9,16 +9,18 @@
 //  15 win_destroy(id)        16 pipe(fds[2])           17 dup2(old, new)
 //  18 chdir(path)            19 getcwd(buf, len)       20 mkdir(path)
 //  21 rmdir(path)            22 rename(old, new)       23 stat(path, st*)
-//  24 isatty(fd) -> 1, если fd — консоль
+//  24 isatty(fd) -> 1, если fd — терминал (консоль или pty)
 //  25 time() -> секунды Unix (RTC)  26 beep(freq, ms)   27 klog(buf, len)
 //  28 socket(type)  29 connect(fd, ip, port)  30 sendto(fd, buf, len, ip, port)
 //  31 recvfrom(fd, buf, len, src*)  32 resolve(name, ip*)  33 ping(ip, seq, rtt*)
 //  34 netinfo(info*); 4-й и 5-й аргументы — в r10 и r8
 //  35 spawn(path, argv, fds[3]) -> pid   36 wait(pid, status*, flags)
 //  37 kill(pid)  38 listen(fd, port)  39 accept(fd, src*) -> fd
+//  40 poll(pollfd*, n, timeout_ms)  41 openpty(fds[2])  42 setfg(fd, pids*, n)
+//  43 sysinfo(what, arg, buf, len)  44 sysctl(op)
 // Пути — относительно текущего каталога процесса (task_cwd).
 // read/write на канале при пустом/полном буфере усыпляют процесс.
-// read(0 | READ_NONBLOCK, ...) не ждёт: 0, если клавиш нет.
+// read(fd | READ_NONBLOCK, ...) не ждёт: FD_WOULD_BLOCK (-100), если данных нет.
 // Выполняются с IF=0 на стеке ядра задачи. Все указатели проверяются
 // по таблицам страниц процесса (user_ptr_ok): ядро и чужая память
 // недоступны.
@@ -37,6 +39,9 @@
 #include "speaker.h"
 #include "klog.h"
 #include "net/net.h"
+#include "tty.h"
+#include "mem.h"
+#include "io.h"
 
 enum {
     SYS_EXIT = 0, SYS_WRITE, SYS_YIELD, SYS_SLEEP, SYS_GETPID, SYS_UPTIME,
@@ -46,6 +51,7 @@ enum {
     SYS_ISATTY, SYS_TIME, SYS_BEEP, SYS_KLOG,
     SYS_SOCKET, SYS_CONNECT, SYS_SENDTO, SYS_RECVFROM, SYS_RESOLVE, SYS_PING, SYS_NETINFO,
     SYS_SPAWN, SYS_WAIT, SYS_KILL, SYS_LISTEN, SYS_ACCEPT,
+    SYS_POLL, SYS_OPENPTY, SYS_SETFG, SYS_SYSINFO, SYS_SYSCTL,
 };
 
 int proc_spawn(const char* path, int cwd, int argc, char** argv);   // elf.c
@@ -122,30 +128,11 @@ u64 syscall_dispatch(struct frame* f) {
         int nonblock = (f->rdi & READ_NONBLOCK) != 0;
         if (len > IO_MAX || !user_ok(buf, len))
             break;
-        if (fd_type(slot, fd) != FD_CON_IN) {
-            r = fd_read(slot, fd, (u8*)(uptr)buf, len);
-            if (r == FD_WOULD_BLOCK) {
-                if (nonblock) {
-                    r = FD_WOULD_BLOCK;    // «пока нет» (как EAGAIN), не путать с концом потока
-                    break;
-                }
-                return task_wait_input(f);  // канал пуст: уснуть и повторить
-            }
-            break;
-        }
-        if (!shell_is_foreground(task_current_pid())) {
-            r = 0;                      // фоновому процессу ввод не положен: EOF
-            break;
-        }
-        if (!console_input_pending()) {
-            if (nonblock) {
-                r = 0;
-                break;
-            }
-            return task_wait_input(f);  // уснуть и повторить вызов при вводе
-        }
-        r = console_read((u8*)(uptr)buf, (u32)len);    // 0 — Ctrl+D (EOF)
-        break;
+        // консоль и pty — tty.c: фоновому процессу EOF, Ctrl+D — EOF
+        r = fd_read(slot, fd, (u8*)(uptr)buf, len);
+        if (r == FD_WOULD_BLOCK && !nonblock)
+            return task_wait_input(f);  // пусто: уснуть и повторить вызов
+        break;                          // с READ_NONBLOCK: FD_WOULD_BLOCK — «пока нет» (EAGAIN)
     }
 
     case SYS_OPEN: {
@@ -452,6 +439,132 @@ u64 syscall_dispatch(struct frame* f) {
         break;
     }
 
+    case SYS_POLL: {
+        // poll(pollfd* fds, n, timeout_ms): pollfd = {int fd; short events; short revents};
+        // -> число готовых, 0 — срок вышел; timeout < 0 — ждать всегда
+        u64 p = f->rdi;
+        long n = (long)f->rsi, tmo = (long)f->rdx;
+        if (n < 0 || n > 64 || (n && !user_ok(p, (u64)n * 8))) {
+            task_poll_done();
+            break;
+        }
+        struct upoll { int fd; short events, revents; }* u = (struct upoll*)(uptr)p;
+        int ready = 0;
+        for (long i = 0; i < n; i++) {
+            int st = fd_ready(slot, u[i].fd);
+            short rev = st < 0 ? 8 : (short)(st & (u[i].events | POLLHUP));    // 8 — POLLNVAL
+            u[i].revents = rev;
+            if (rev)
+                ready++;
+        }
+        if (ready || tmo == 0 || (tmo > 0 && task_poll_expired((u32)tmo))) {
+            task_poll_done();
+            r = ready;
+            break;
+        }
+        return task_wait_input(f);      // любое событие (пакет, клавиша, канал) или срок
+    }
+
+    case SYS_OPENPTY: {
+        if (!user_ok(f->rdi, 8))
+            break;
+        int k[2];
+        r = fd_openpty(slot, k);
+        if (r == 0) {
+            ((int*)(uptr)f->rdi)[0] = k[0];
+            ((int*)(uptr)f->rdi)[1] = k[1];
+        }
+        break;
+    }
+
+    case SYS_SETFG: {
+        // setfg(fd, pids*, n): группа переднего плана терминала fd; n = 0 — «Ctrl+C — мне»
+        int m = 0, n = (int)f->rdx;
+        struct tty* t = fd_tty(slot, (int)f->rdi, &m);
+        if (!t || n < 0 || n > 4 || (n && !user_ok(f->rsi, (u64)n * 4)))
+            break;
+        int pids[4];
+        for (int i = 0; i < n; i++)
+            pids[i] = ((const int*)(uptr)f->rsi)[i];
+        r = tty_setfg(t, task_current_pid(), m, pids, n);
+        break;
+    }
+
+    case SYS_SYSINFO: {
+        // sysinfo(what, arg, buf, len) — сведения для ps, mem, df, dmesg, version
+        u64 b = f->rdx, len = f->r10;
+        if (len > IO_MAX || !user_ok(b, len))
+            break;
+        switch (f->rdi) {
+        case 1: {                       // SI_PROC: задача в слоте arg
+            struct task_info ti;
+            if (len < sizeof(ti))
+                break;
+            r = task_info((int)f->rsi, &ti);
+            if (r == 0)
+                *(struct task_info*)(uptr)b = ti;
+            break;
+        }
+        case 2:                         // SI_MEM: страниц всего, свободно, размер страницы
+            if (len < 12)
+                break;
+            ((u32*)(uptr)b)[0] = mem_total_pages();
+            ((u32*)(uptr)b)[1] = mem_free_pages();
+            ((u32*)(uptr)b)[2] = PAGE_SIZE;
+            r = 0;
+            break;
+        case 3: {                       // SI_DISK: см. fs_info
+            u32 o[7];
+            if (len < sizeof(o))
+                break;
+            r = fs_info(o);
+            if (r == 0)
+                for (int i = 0; i < 7; i++)
+                    ((u32*)(uptr)b)[i] = o[i];
+            break;
+        }
+        case 4:                         // SI_KLOG: журнал с позиции arg
+            r = klog_read((u32)f->rsi, (char*)(uptr)b, (u32)len);
+            break;
+        case 5: {                       // SI_VERSION
+            const char* v = BPOS_VERSION;
+            u64 i = 0;
+            for (; v[i] && i + 1 < len; i++)
+                ((char*)(uptr)b)[i] = v[i];
+            if (len)
+                ((char*)(uptr)b)[i] = 0;
+            r = (long)i;
+            break;
+        }
+        }
+        break;
+    }
+
+    case SYS_SYSCTL:
+        // sysctl(op): 1 — перезагрузка, 2 — останов, 3 — рабочий стол вкл/выкл, 4 — DHCP заново
+        if (f->rdi == 1) {
+            klog("sysctl: reboot (pid %d)", task_current_pid());
+            outb(0x64, 0xFE);
+            for (;;)
+                __asm__ volatile("hlt");
+        } else if (f->rdi == 2) {
+            vga_print("system halted\n", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
+            __asm__ volatile("cli");
+            for (;;)
+                __asm__ volatile("hlt");
+        } else if (f->rdi == 3) {
+            shell_request_gui();
+            r = 0;
+        } else if (f->rdi == 4) {
+            if (netcfg.up) {
+                dhcp_start();
+                r = 0;
+            } else {
+                r = NET_E_DOWN;
+            }
+        }
+        break;
+
     case SYS_NETINFO: {
         // netinfo(struct) — см. user/libbp.h, net_info
         if (!user_ok(f->rdi, 48))
@@ -476,8 +589,7 @@ u64 syscall_dispatch(struct frame* f) {
     }
 
     case SYS_ISATTY: {
-        int t = fd_type(slot, (int)f->rdi);
-        r = (t == FD_CON_IN || t == FD_CON_OUT) ? 1 : 0;
+        r = fd_isatty(slot, (int)f->rdi);
         break;
     }
 

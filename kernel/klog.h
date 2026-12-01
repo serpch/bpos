@@ -12,6 +12,7 @@ void serial_putc(char c);
 
 void klog(const char* fmt, ...);        // %s %d %u %x %c
 void klog_raw(const char* s, u32 len);  // готовая строка (от программ), без формата
-void klog_dump(void);                   // dmesg: кольцо на экран
+void klog_dump(void);
+u32  klog_read(u32 pos, char* dst, u32 len);   // для dmesg: байты с позиции, 0 — конец                   // dmesg: кольцо на экран
 
 #endif

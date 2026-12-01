@@ -1,12 +1,16 @@
 // ============================================
-// BpOS — командный шелл (задача 0)
+// BpOS — шелл ядра (задача 0), запасной
+// При загрузке он запускает /BIN/SH.ELF (shell_start_user) и отдаёт ему
+// консоль; сам принимает команды, только когда передний план консоли
+// пуст: sh завершился (exit), упал или его нет на диске. Приглашение —
+// "kernel /> ". Набрать sh — снова пользовательский шелл.
 // Строка: слова, "кавычки", конвейер |, перенаправления < > >>, фон &.
 // Команды: встроенные (cd, pwd, ps, kill, gui, ...) или программы —
 // путь, ИМЯ.ELF в текущем каталоге, /BIN/ИМЯ.ELF. ls/cat/rm/echo/mkdir
 // берутся из /BIN, если там есть, иначе встроенные.
 // Конвейер: процессы стадий запускаются сразу, между ними — каналы;
-// без & это группа переднего плана: клавиши идут в её ввод (стадии с
-// fd 0 = консоль), Ctrl+C убивает всю группу, приглашение — когда все
+// без & это группа переднего плана консоли (tty_setfg): клавиши идут в
+// её ввод, Ctrl+C убивает всю группу (tty.c), приглашение — когда все
 // завершились. Редактор строки: ←/→, Home/End, Delete, история ↑/↓,
 // Tab — дополнение команд и путей.
 // ============================================
@@ -27,6 +31,7 @@
 #include "speaker.h"
 #include "klog.h"
 #include "net/net.h"
+#include "tty.h"
 
 #define LINE_MAX   160
 #define HIST_MAX   16
@@ -52,13 +57,11 @@ static int prompt_len = 0;
 static u32 prompt_version = 0;                  // vga_version() сразу после приглашения
 static volatile int need_prompt = 0;
 
-static int fg_pids[MAX_STAGES];                 // группа переднего плана
-static int fg_count = 0;
-static u8 input[INPUT_SIZE];
-static u32 in_head = 0, in_tail = 0;
 
+// каталог для окна «Файлы»: у программы переднего плана (sh) — её, иначе шелла ядра
 int shell_cwd(void) {
-    return cwd;
+    int pid = tty_console_top_pid();
+    return pid ? task_cwd_of_pid(pid) : cwd;
 }
 
 static void print_err(const char* a, const char* b) {
@@ -72,10 +75,11 @@ static void print_err(const char* a, const char* b) {
 
 static void prompt(void) {
     char path[96];
+    vga_print("kernel ", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
     fs_path_of(cwd, path, sizeof(path));
     vga_print(path, vga_attr(VGA_LIGHT_BLUE, VGA_BLACK));
     vga_print("> ", vga_attr(VGA_LIGHT_CYAN, VGA_BLACK));
-    prompt_len = (int)str_len(path) + 2;
+    prompt_len = (int)str_len(path) + 2 + 7;
     prompt_version = vga_version();
     drawn_len = 0;
 }
@@ -383,6 +387,9 @@ static void cmd_ifconfig(void) {
 
 static void cmd_help(void) {
     u8 a = ATTR_TEXT, h = ATTR_HI;
+    vga_print("this is the kernel (fallback) shell; the user shell is ", a);
+    vga_print("sh", h);
+    vga_print(" (/BIN/SH.ELF)\n", a);
     vga_print("built-in: ", a);
     vga_print("cd pwd ls cat echo touch write rm mkdir rmdir df mem memtest\n", h);
     vga_print("          ps kill run uptime sleep date beep dmesg ifconfig dhcp clear gui exit\n", h);
@@ -390,7 +397,7 @@ static void cmd_help(void) {
     vga_print("programs: ", a);
     vga_print("any name from /BIN (ls -l, cat, wc, grep, head, tail, sort, more,\n", h);
     vga_print("          cp, mv, rm, mkdir, echo, play, ping, nslookup, wget, nc,\n", h);
-    vga_print("          httpd, telnetd,\n", h);
+    vga_print("          httpd, telnetd, sh,\n", h);
     vga_print("          edit, snake, clock, paint, life, calc)\n", h);
     vga_print("syntax:   ", a);
     vga_print("cmd args | cmd > FILE  >> FILE  < FILE  &   \"quoted words\"\n", h);
@@ -561,7 +568,7 @@ static int run_builtin(int argc, char** argv) {
             vga_print("usage: crashtest df|pf   (DANGER: halts the system)\n", a);
         }
     } else if (str_eq(c, "version")) {
-        vga_print("BpOS v3.1 - servers\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
+        vga_print(BPOS_VERSION "\n",vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
         vga_print("kernel: x86_64, ring 0/3, scheduler, int 0x80, ELF, pipes, BFS3, BGA,\n", a);
         vga_print("        RTC, PC speaker, COM1 log, IST for #DF,\n", a);
         vga_print("        e1000 (IRQ), ARP, IPv4, ICMP, UDP, DHCP, DNS, loopback,\n", a);
@@ -680,10 +687,7 @@ static void run_pipeline(struct stage* st, int n, int bg) {
         vga_put_char('\n', ATTR_TEXT);
         return;
     }
-    fg_count = n;
-    for (int i = 0; i < n; i++)
-        fg_pids[i] = pids[i];
-    in_head = in_tail = 0;
+    tty_setfg(tty_console(), 0, 0, pids, n);      // группа переднего плана консоли
 }
 
 static void execute(char* s) {
@@ -872,7 +876,7 @@ static void submit(void) {
         cmd[i] = line[i];
     line_len = line_pos = drawn_len = 0;
     execute(cmd);
-    if (!fg_count)
+    if (!tty_busy(tty_console()))
         prompt();
 }
 
@@ -913,48 +917,26 @@ static void shell_key(u8 k) {
     }
 }
 
-// --- процесс переднего плана и ввод консоли ---
-
-int shell_is_foreground(int pid) {
-    for (int i = 0; i < fg_count; i++)
-        if (pid && fg_pids[i] == pid)
-            return 1;
+// /BIN/SH.ELF на переднем плане консоли (при загрузке); 0 — запущен
+int shell_start_user(void) {
+    char* argv[2] = { "sh", 0 };
+    char path[96];
+    if (find_program("sh", path, sizeof(path)) != 0)
+        return -1;
+    int pid = proc_spawn(path, cwd, 1, argv);
+    if (pid < 0)
+        return pid;
+    tty_setfg(tty_console(), 0, 0, &pid, 1);
     return 0;
 }
 
-// забрать до len байт ввода. Ctrl+D — «конец ввода»: читаем до него,
-// а если он первый, съедаем его и возвращаем 0 (EOF)
-int console_read(u8* dst, u32 len) {
-    u32 n = 0;
-    while (n < len && in_tail != in_head) {
-        u8 c = input[in_tail % INPUT_SIZE];
-        if (c == KEY_CTRL('D')) {
-            if (n == 0)
-                in_tail++;
-            break;
-        }
-        dst[n++] = c;
-        in_tail++;
-    }
-    return (int)n;
-}
+// --- ввод консоли ---
 
-int console_input_pending(void) {
-    return in_tail != in_head;
-}
-
-// клавиша от консоли (главный цикл kmain или окно «Терминал» в GUI)
+// клавиша от консоли (главный цикл kmain или окно «Терминал» в GUI):
+// есть передний план — терминалу (tty.c: его ввод, Ctrl+C), иначе — шеллу ядра
 void console_key(u8 c) {
-    if (fg_count) {
-        if (c == KEY_CTRL('C')) {
-            vga_print("^C\n", ATTR_TEXT);
-            for (int i = 0; i < fg_count; i++)
-                task_kill(fg_pids[i]);          // task_reap уберёт и вернёт приглашение
-            return;
-        }
-        if (in_head - in_tail < INPUT_SIZE)
-            input[in_head++ % INPUT_SIZE] = c;
-        task_wake_input();
+    if (tty_busy(tty_console())) {
+        tty_input(tty_console(), c);
         return;
     }
     if (c == KEY_CTRL('C')) {                   // без программы: бросить набранную строку
@@ -968,28 +950,16 @@ void console_key(u8 c) {
     shell_key(c);
 }
 
-static void fg_remove(int pid) {
-    for (int i = 0; i < fg_count; i++)
-        if (fg_pids[i] == pid) {
-            fg_pids[i] = fg_pids[--fg_count];
-            break;
-        }
-    if (fg_count == 0) {
-        in_head = in_tail = 0;
-        vga_ansi_reset();                       // программа могла оставить цвет/скрытый курсор
-        console_newline_if_needed();
-        shell_output_interrupted();             // shell_poll выведет приглашение
-    }
+// передний план консоли опустел: шелл ядра снова принимает команды
+void shell_console_released(void) {
+    vga_ansi_reset();                           // программа могла оставить цвет/скрытый курсор
+    console_newline_if_needed();
+    shell_output_interrupted();                 // shell_poll выведет приглашение
 }
 
 // процесс открыл окно: терминал ему больше не нужен
 void shell_detach_foreground(int pid) {
-    if (shell_is_foreground(pid))
-        fg_remove(pid);
-}
-
-void shell_foreground_exited(int pid) {
-    fg_remove(pid);
+    tty_detach(pid);
 }
 
 // --- вывод фоновых процессов поверх приглашения ---
@@ -1012,9 +982,23 @@ void console_newline_if_needed(void) {
     vga_put_char('\n', ATTR_TEXT);
 }
 
+static volatile int gui_toggle = 0;
+
+// sysctl(GUI) из процесса: переключить рабочий стол в цикле задачи 0
+void shell_request_gui(void) {
+    gui_toggle = 1;
+}
+
 // когда процесс допечатал строку — вывести приглашение и набранное заново
 void shell_poll(void) {
-    if (!need_prompt || fg_count)
+    if (gui_toggle) {
+        gui_toggle = 0;
+        if (gui_active())
+            gui_request_exit();
+        else if (gui_start() != 0)
+            klog("gui: no Bochs/QEMU BGA video (run QEMU with -vga std)");
+    }
+    if (!need_prompt || tty_busy(tty_console()))
         return;
     int r, c;
     vga_cursor(&r, &c);

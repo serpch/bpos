@@ -140,3 +140,16 @@ void klog_dump(void) {
     for (u32 i = start; i < ring_head; i++)
         vga_put_char(ring[i % RING], attr);
 }
+
+// журнал для программ (dmesg): байты с позиции pos от начала сохранённого
+// (с первой целой строки); сколько скопировано, 0 — конец
+u32 klog_read(u32 pos, char* dst, u32 len) {
+    u32 start = ring_head > RING ? ring_head - RING : 0;
+    if (ring_head > RING)
+        while (start < ring_head && ring[start % RING] != '\n')
+            start++;
+    u32 n = 0;
+    for (u32 i = start + pos; i < ring_head && n < len; i++)
+        dst[n++] = ring[i % RING];
+    return n;
+}
