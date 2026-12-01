@@ -7,7 +7,9 @@
 
 void  mem_init(void);
 u32   pmm_alloc_page(void);         // выдать одну страницу (адрес или 0)
-void  pmm_free_page(u32 addr);
+void  pmm_free_page(u32 addr);         // счётчик ссылок -1; освобождается на нуле
+void  pmm_ref(u32 addr);                // ещё одна ссылка (fork, общая память)
+u32   pmm_refcount(u32 addr);
 u32   pmm_alloc_pages(u32 n);       // n непрерывных страниц (адрес или 0)
 void  pmm_free_pages(u32 addr, u32 n);
 u32   mem_total_pages(void);

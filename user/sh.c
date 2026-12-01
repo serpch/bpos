@@ -5,7 +5,8 @@
 // Строка: слова, "кавычки", конвейер |, перенаправления < > >>, фон &,
 // несколько команд через ;, $? — код последней команды.
 // Программа ищется как путь, ИМЯ.ELF или /BIN/ИМЯ.ELF и запускается
-// вызовом spawn: 0/1/2 ребёнка — файлы, каналы или терминал шелла.
+// парой fork + exec: в ребёнке (копии шелла) на 0/1/2 ставятся файлы,
+// каналы или терминал шелла, лишние дескрипторы закрываются, и exec.
 // Задание без & шелл делает передним планом терминала (setfg): только
 // оно читает клавиши, Ctrl+C (SIGINT) прерывает его, Ctrl+Z (SIGTSTP)
 // останавливает, а шелл ждёт (wait с WUNTRACED). Остановленное задание
@@ -595,7 +596,7 @@ static int run_builtin(int argc, char** argv) {
         char v[64];
         sysinfo(SI_VERSION, 0, v, sizeof(v));
         printf("%s\n", v);
-        printf("shell: /BIN/SH.ELF (user mode), terminals: console + pty, poll, signals, job control\n");
+        printf("shell: /BIN/SH.ELF, fork + exec, job control, console + pty terminals\n");
     } else if (!strcmp(c, "reboot")) {
         sysctl(SYSCTL_REBOOT);
     } else if (!strcmp(c, "halt")) {
@@ -706,7 +707,19 @@ static int run_pipeline(struct stage* st, int n, int bg, const char* cmdtext) {
             fds[0] = i == 0 ? (in_fd >= 0 ? in_fd : STDIN) : pipes[i - 1][0];
             fds[1] = i == n - 1 ? (out_fd >= 0 ? out_fd : STDOUT) : pipes[i][1];
             fds[2] = STDERR;
-            int pid = spawn(paths[i], st[i].argv, fds);
+            // как в Unix: fork — копия шелла (страницы общие до записи), в ребёнке
+            // дескрипторы ставятся на 0/1/2, лишние закрываются, и exec — программа
+            int pid = fork();
+            if (pid == 0) {
+                for (int k = 0; k < 3; k++)
+                    if (fds[k] != k)
+                        dup2(fds[k], k);
+                for (int fd = 3; fd < 16; fd++)
+                    close(fd);          // концы каналов и файлы перенаправлений
+                int e = exec(paths[i], st[i].argv);
+                spawn_error(st[i].argv[0], e);
+                exit(126);
+            }
             if (pid < 0) {
                 spawn_error(st[i].argv[0], pid);
                 rc = 126;

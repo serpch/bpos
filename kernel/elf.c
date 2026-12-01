@@ -77,10 +77,10 @@ static u64 push_args(u64 cr3, int argc, char** argv, u64* argv_out) {
     return sp;                          // _start: rsp кратен 16, main получит обычный кадр
 }
 
-// 0+ — pid, <0 — ошибка: -1 нет файла, -2 не ELF, -3 нет памяти/плохой сегмент, -4 нет слота
-// path — путь к ELF (от cwd), cwd станет текущим каталогом процесса;
-// argv[0] — имя программы, argc <= 8, суммарно строки короче строки шелла
-int proc_spawn(const char* path, int cwd, int argc, char** argv) {
+// загрузить программу в новое адресное пространство (не создавая задачи):
+// 0 или <0: -1 нет файла, -2 не ELF, -3 нет памяти/плохой сегмент.
+// Общая часть proc_spawn и exec.
+int elf_load(const char* path, int cwd, int argc, char** argv, struct elf_image* out) {
     u32 size = 0;
     u8* file = (u8*)fs_read(path, cwd, &size);
     if (!file)
@@ -89,6 +89,10 @@ int proc_spawn(const char* path, int cwd, int argc, char** argv) {
     for (const char* p = path; *p; p++)
         if (*p == '/')
             name = p + 1;
+    int k = 0;
+    for (; name[k] && k < 15; k++)
+        out->name[k] = name[k];
+    out->name[k] = 0;
 
     const struct elf64_ehdr* eh = (const struct elf64_ehdr*)file;
     int rc = -2;
@@ -115,7 +119,6 @@ int proc_spawn(const char* path, int cwd, int argc, char** argv) {
         if (ph[i].vaddr + ph[i].memsz > image_end)
             image_end = ph[i].vaddr + ph[i].memsz;
     }
-    u64 brk = (image_end + 4095) & ~0xFFFull;   // куча начинается за образом
     if (vmm_map_user(cr3, USER_STACK_TOP - 4096) != 0) {   // верх стека: тут argv
         vmm_destroy(cr3);
         goto out;
@@ -130,17 +133,29 @@ int proc_spawn(const char* path, int cwd, int argc, char** argv) {
         rc = -2;
         goto out;
     }
-
-    u64 argv_va = 0;
-    u64 rsp = push_args(cr3, argc, argv, &argv_va);
-    rc = task_spawn_user(name, cr3, eh->entry, rsp, (u64)argc, argv_va, brk);
-    if (rc < 0) {
-        vmm_destroy(cr3);
-        rc = -4;
-    } else {
-        task_set_cwd(task_slot_of_pid(rc), cwd);
-    }
+    out->cr3 = cr3;
+    out->entry = eh->entry;
+    out->brk = (image_end + 4095) & ~0xFFFull;     // куча начинается за образом
+    out->rsp = push_args(cr3, argc, argv, &out->argv);
+    rc = 0;
 out:
     kfree(file);
+    return rc;
+}
+
+// 0+ — pid, <0 — ошибка: -1 нет файла, -2 не ELF, -3 нет памяти/плохой сегмент, -4 нет слота
+// path — путь к ELF (от cwd), cwd станет текущим каталогом процесса;
+// argv[0] — имя программы, argc <= 8, суммарно строки короче строки шелла
+int proc_spawn(const char* path, int cwd, int argc, char** argv) {
+    struct elf_image im;
+    int rc = elf_load(path, cwd, argc, argv, &im);
+    if (rc < 0)
+        return rc;
+    rc = task_spawn_user(im.name, im.cr3, im.entry, im.rsp, (u64)argc, im.argv, im.brk);
+    if (rc < 0) {
+        vmm_destroy(im.cr3);
+        return -4;
+    }
+    task_set_cwd(task_slot_of_pid(rc), cwd);
     return rc;
 }

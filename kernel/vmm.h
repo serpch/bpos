@@ -23,5 +23,15 @@ u64  vmm_lookup(u64 cr3, u64 vaddr);    // физический адрес ст�
 void vmm_destroy(u64 cr3);              // освободить всё пространство пользователя
 int  user_ptr_ok(u64 cr3, u64 ptr, u64 len);
 u32  vmm_user_pages(u64 cr3);           // страниц процесса (без общих) — RSS
+u64* vmm_pte(u64 cr3, u64 vaddr, int create);
+void vmm_flush(u64 cr3, u64 vaddr);
+u64  vmm_fork(u64 cr3);                 // копия пространства: COW для частных страниц
+int  vmm_cow_fault(u64 cr3, u64 vaddr); // 0 — скопировано/своё, 1 — не COW, -1 — нет памяти
+u32  vmm_unmap_page(u64 cr3, u64 vaddr, int* dirty);
+int  vmm_map_page(u64 cr3, u64 vaddr, u32 page, int writable, int mshared);
+
+// окно mmap
+#define MMAP_BASE      0x68000000ull
+#define MMAP_END       0x7F000000ull
 
 #endif

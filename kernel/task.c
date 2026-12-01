@@ -28,6 +28,7 @@
 #include "klog.h"
 #include "tty.h"
 #include "signal.h"
+#include "mmap.h"
 
 #define KSTACK_SIZE (16 * 1024)
 
@@ -53,6 +54,7 @@ struct task {
     int  stopped;           // остановлен (SIGSTOP/SIGTSTP): планировщик пропускает
     int  stop_reported;     // родитель уже узнал об остановке (wait WUNTRACED)
     int  restarting;        // кадр перемотан на int 0x80 (ждущий вызов повторится)
+    struct mm mm;           // области mmap
 };
 
 static struct task tasks[MAX_TASKS];
@@ -121,6 +123,7 @@ int task_spawn_user(const char* name, u64 cr3, u64 entry, u64 user_rsp,
     t->catch_intr = 0;
     t->poll_on = 0;
     t->stopped = t->stop_reported = t->restarting = 0;
+    mm_init(&t->mm);
     {
         u8* z = (u8*)&t->sig;
         for (u32 k = 0; k < sizeof(t->sig); k++)
@@ -277,10 +280,154 @@ int task_prepare_user(u64 ptr, u64 len) {
         return 0;
     if (ptr < USER_BASE || ptr >= USER_END || len > USER_END - ptr)
         return -1;
-    for (u64 p = ptr & ~0xFFFull; p < ptr + len; p += 4096)
-        if (!vmm_lookup(tasks[cur].cr3, p) && task_demand_page(p) != 0)
+    u64 cr3 = tasks[cur].cr3;
+    for (u64 p = ptr & ~0xFFFull; p < ptr + len; p += 4096) {
+        if (!vmm_lookup(cr3, p)) {
+            int r = mm_fault(&tasks[cur].mm, cr3, p, 0);
+            if (r == 1)
+                r = task_demand_page(p);
+            if (r != 0)
+                return -1;
+        }
+        // ядро может писать сюда (буфер read): общую после fork страницу — скопировать
+        if (vmm_cow_fault(cr3, p) < 0)
             return -1;
+    }
     return 0;
+}
+
+// #PF из ring 3: err бит 0 — страница есть (нарушение прав), бит 1 — запись.
+// 0 — исправлено (повторить инструкцию), 1 — настоящая ошибка, -1 — нет памяти
+int task_page_fault(u64 addr, u64 err) {
+    if (cur == 0)
+        return 1;
+    struct task* t = &tasks[cur];
+    if ((err & 1) && (err & 2)) {       // запись в защищённую: может, копия при записи
+        int r = vmm_cow_fault(t->cr3, addr);
+        return r;
+    }
+    if (err & 1)
+        return 1;
+    int r = mm_fault(&t->mm, t->cr3, addr, (err & 2) != 0);
+    if (r == 1)
+        return task_demand_page(addr);
+    return r == -2 ? 1 : r;
+}
+
+// --- fork / exec / mmap ---
+
+long task_fork(struct frame* f) {
+    struct task* p = &tasks[cur];
+    if (cur == 0)
+        return -1;
+    int slot = -1;
+    for (int i = 1; i < MAX_TASKS; i++)
+        if (tasks[i].state == T_FREE) {
+            slot = i;
+            break;
+        }
+    if (slot < 0)
+        return -4;
+    u8* kstack = (u8*)kmalloc(KSTACK_SIZE);
+    if (!kstack)
+        return -3;
+    u64 cr3 = vmm_fork(p->cr3);
+    if (!cr3) {
+        kfree(kstack);
+        return -3;
+    }
+    struct task* t = &tasks[slot];
+    {                                   // имя, cwd, куча, сигналы, области mmap...
+        u8* d = (u8*)t;
+        const u8* s = (const u8*)p;
+        for (u32 k = 0; k < sizeof(struct task); k++)
+            d[k] = s[k];
+    }
+    t->pid = next_pid++;
+    t->parent = p->pid;
+    t->cr3 = cr3;
+    t->kstack = kstack;
+    t->ticks = 0;
+    t->exit_code = 0;
+    t->reported = 0;
+    t->released = 0;
+    t->catch_intr = 0;
+    t->poll_on = 0;
+    t->stopped = t->stop_reported = t->restarting = 0;
+    t->sig.pending = 0;
+    t->sig.in_handler = 0;
+    mm_fork(&t->mm, &p->mm);
+    fd_init_task(slot);
+    for (int fd = 0; fd < MAX_FD; fd++)
+        if (fd_copy(cur, fd, slot, fd) != 0)
+            fd_close(slot, fd);         // у родителя закрыт — у ребёнка тоже
+    // кадр ребёнка — копия кадра родителя на своём стеке ядра; fork вернёт ему 0
+    u64 top = ((u64)(uptr)kstack + KSTACK_SIZE) & ~0xFull;
+    struct frame* cf = (struct frame*)(uptr)(top - sizeof(struct frame));
+    u8* d = (u8*)cf;
+    const u8* s = (const u8*)f;
+    for (u32 k = 0; k < sizeof(struct frame); k++)
+        d[k] = s[k];
+    cf->rax = 0;
+    t->rsp = (u64)(uptr)cf;
+    t->state = T_READY;
+    klog("proc: fork pid %d -> pid %d %s", p->pid, t->pid, t->name);
+    return t->pid;
+}
+
+long task_exec(struct frame* f, const char* path, int argc, char** argv) {
+    struct task* t = &tasks[cur];
+    if (cur == 0)
+        return -1;
+    struct elf_image im;
+    int rc = elf_load(path, t->cwd, argc, argv, &im);
+    if (rc < 0)
+        return rc;                      // процесс остаётся прежним
+    u64 old = t->cr3;
+    appwin_destroy_all(cur);
+    mm_release(&t->mm, old);
+    t->cr3 = im.cr3;
+    __asm__ volatile("mov %0, %%cr3" :: "r"(im.cr3) : "memory");
+    vmm_destroy(old);                   // старое пространство — уже не текущее
+    for (int i = 0; i < 16; i++)
+        t->name[i] = im.name[i];
+    t->brk_base = t->brk = im.brk;
+    for (int s = 0; s < NSIG; s++)      // обработчиков больше нет (их код исчез), SIG_IGN остаётся
+        if (t->sig.handler[s] != SIG_IGN)
+            t->sig.handler[s] = SIG_DFL;
+    t->sig.in_handler = 0;
+    t->catch_intr = 0;
+    u64 cs = f->cs, ss = f->ss;
+    u8* z = (u8*)f;
+    for (u32 k = 0; k < sizeof(struct frame); k++)
+        z[k] = 0;
+    f->rip = im.entry;
+    f->cs = cs;
+    f->ss = ss;
+    f->rflags = 0x202;
+    f->rsp = im.rsp;
+    f->rdi = (u64)argc;
+    f->rsi = im.argv;
+    klog("proc: pid %d exec %s", t->pid, t->name);
+    return 0;
+}
+
+long task_mmap(u64 len, u32 prot, u32 flags, int fd, u32 off) {
+    struct task* t = &tasks[cur];
+    int file = -1;
+    if (!(flags & MAP_ANON)) {
+        int writable = 0;
+        file = fd_file_entry(cur, fd, &writable);
+        if (file < 0)
+            return -1;
+        if ((flags & MAP_SHARED) && (prot & PROT_WRITE) && !writable)
+            return -1;                  // писать в файл через память — только если открыт на запись
+    }
+    return mm_map(&t->mm, len, prot, flags, file, off);
+}
+
+int task_munmap(u64 addr) {
+    return mm_unmap(&tasks[cur].mm, tasks[cur].cr3, addr);
 }
 
 u64 task_exit(struct frame* f, int code) {
@@ -369,6 +516,7 @@ static void task_release(int i) {
         return;
     fd_close_all(i);                    // каналы закрываются, изменённые файлы сохраняются
     appwin_destroy_all(i);              // окна процесса исчезают с экрана
+    mm_release(&t->mm, t->cr3);         // mmap: изменённые общие страницы — в файлы
     vmm_destroy(t->cr3);
     kfree(t->kstack);
     t->kstack = 0;

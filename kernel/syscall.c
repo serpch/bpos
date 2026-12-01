@@ -19,6 +19,7 @@
 //  40 poll(pollfd*, n, timeout_ms)  41 openpty(fds[2])  42 setfg(fd, pids*, n)
 //  43 sysinfo(what, arg, buf, len)  44 sysctl(op)
 //  45 sigaction(sig, handler, flags, restorer)  46 sigreturn()
+//  47 fork()  48 exec(path, argv)  49 mmap(addr, len, prot, flags, fd, off)  50 munmap(addr, len)
 //  kill(pid, sig) и wait(..., WUNTRACED) — сигналы (signal.c)
 // Пути — относительно текущего каталога процесса (task_cwd).
 // read/write на канале при пустом/полном буфере усыпляют процесс.
@@ -56,6 +57,7 @@ enum {
     SYS_SPAWN, SYS_WAIT, SYS_KILL, SYS_LISTEN, SYS_ACCEPT,
     SYS_POLL, SYS_OPENPTY, SYS_SETFG, SYS_SYSINFO, SYS_SYSCTL,
     SYS_SIGACTION, SYS_SIGRETURN,
+    SYS_FORK, SYS_EXEC, SYS_MMAP, SYS_MUNMAP,
 };
 
 int proc_spawn(const char* path, int cwd, int argc, char** argv);   // elf.c
@@ -446,6 +448,49 @@ u64 syscall_dispatch(struct frame* f) {
 
     case SYS_SIGRETURN:
         return signal_return(f);        // rax и прочие — из сохранённого кадра
+
+    case SYS_FORK:
+        r = task_fork(f);               // ребёнку — 0 (в копии кадра)
+        break;
+
+    case SYS_EXEC: {
+        // exec(path, argv): та же разборка аргументов, что у spawn
+        static char ebuf[PATH_MAX + 512];
+        char* kargv[SPAWN_ARGS + 1];
+        if (copy_user_str(ebuf, f->rdi, PATH_MAX) <= 0)
+            break;
+        int used = PATH_MAX, argc = 0, bad = 0;
+        while (f->rsi) {
+            u64 pa = f->rsi + (u64)argc * 8;
+            if (!user_ok(pa, 8)) { bad = 1; break; }
+            u64 sp = *(const u64*)(uptr)pa;
+            if (!sp)
+                break;
+            if (argc == SPAWN_ARGS) { bad = 1; break; }
+            int n = copy_user_str(ebuf + used, sp, (int)sizeof(ebuf) - used);
+            if (n < 0) { bad = 1; break; }
+            kargv[argc++] = ebuf + used;
+            used += n + 1;
+        }
+        if (bad)
+            break;
+        if (!argc)
+            kargv[argc++] = ebuf;
+        kargv[argc] = 0;
+        r = task_exec(f, ebuf, argc, kargv);
+        if (r == 0)
+            return (u64)(uptr)f;        // кадр уже новой программы
+        break;
+    }
+
+    case SYS_MMAP:
+        // mmap(addr (подсказка не используется), len, prot, flags, fd, off) -> адрес
+        r = task_mmap(f->rsi, (u32)f->rdx, (u32)f->r10, (int)f->r8, (u32)f->r9);
+        break;
+
+    case SYS_MUNMAP:
+        r = task_munmap(f->rdi);
+        break;
 
     case SYS_LISTEN: {
         void* t = fd_object(slot, (int)f->rdi, FD_TCP);

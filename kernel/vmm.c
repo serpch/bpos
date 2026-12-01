@@ -17,7 +17,10 @@
 #define PTE_RW 0x002ull
 #define PTE_U  0x004ull
 #define PTE_PS 0x080ull
+#define PTE_D  0x040ull
 #define PTE_SHARED 0x200ull     // бит 9 (AVL): страница чужая (окно, шрифт) — vmm_destroy её не освобождает
+#define PTE_COW    0x400ull     // бит 10 (AVL): общая после fork, защищена от записи — копия при записи
+#define PTE_MSHARED 0x800ull    // бит 11 (AVL): общая память mmap(MAP_SHARED) — после fork остаётся общей
 #define ADDR_MASK 0x000FFFFFFFFFF000ull
 
 static u64 kernel_cr3;
@@ -175,4 +178,117 @@ u32 vmm_user_pages(u64 cr3) {
                 n++;
     }
     return n;
+}
+
+// --- fork: копирование при записи ---
+
+static void flush_if_current(u64 cr3, u64 vaddr) {
+    u64 cur;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cur));
+    if ((cur & ADDR_MASK) == (cr3 & ADDR_MASK))
+        __asm__ volatile("invlpg (%0)" :: "r"(vaddr) : "memory");
+}
+
+// запись PT для vaddr (create — создать недостающие таблицы); 0 — нет
+u64* vmm_pte(u64 cr3, u64 vaddr, int create) {
+    if (vaddr < USER_BASE || vaddr >= USER_END)
+        return 0;
+    return walk(cr3, vaddr, create);
+}
+
+void vmm_flush(u64 cr3, u64 vaddr) {
+    flush_if_current(cr3, vaddr);
+}
+
+// новое пространство с теми же страницами: частные записываемые — у обоих только
+// для чтения с битом COW; общие mmap — общими; окна программ ребёнку не достаются
+u64 vmm_fork(u64 src) {
+    u64 dst = vmm_create();
+    if (!dst)
+        return 0;
+    u64* spd_e = &table(table(src)[0])[1];
+    if (!(*spd_e & PTE_P))
+        return dst;
+    u64* spd = table(*spd_e);
+    for (int i = 0; i < 512; i++) {
+        if (!(spd[i] & PTE_P))
+            continue;
+        u64* spt = table(spd[i]);
+        for (int j = 0; j < 512; j++) {
+            u64 e = spt[j];
+            if (!(e & PTE_P))
+                continue;
+            u64 va = USER_BASE + ((u64)i << 21) + ((u64)j << 12);
+            if ((e & PTE_SHARED) && va >= WIN_VADDR(0))
+                continue;               // буфер окна принадлежит родителю
+            u64* d = walk(dst, va, 1);
+            if (!d) {
+                vmm_destroy(dst);
+                return 0;
+            }
+            if (e & PTE_SHARED) {       // шрифт: как есть, без счётчика
+                *d = e;
+                continue;
+            }
+            if ((e & PTE_RW) && !(e & PTE_MSHARED)) {
+                e = (e & ~PTE_RW) | PTE_COW;
+                spt[j] = e;             // и у родителя — только для чтения
+            }
+            *d = e & ~PTE_D;
+            pmm_ref((u32)(e & ADDR_MASK));
+        }
+    }
+    // у родителя сменились права — сбросить TLB целиком
+    u64 cur;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cur));
+    if ((cur & ADDR_MASK) == (src & ADDR_MASK))
+        __asm__ volatile("mov %0, %%cr3" :: "r"(cur) : "memory");
+    return dst;
+}
+
+// запись в страницу с COW: 0 — готово (своя копия или единственный владелец),
+// 1 — это не COW, -1 — нет памяти
+int vmm_cow_fault(u64 cr3, u64 vaddr) {
+    u64* pte = vmm_pte(cr3, vaddr & ~0xFFFull, 0);
+    if (!pte || !(*pte & PTE_P) || !(*pte & PTE_COW))
+        return 1;
+    u32 old = (u32)(*pte & ADDR_MASK);
+    if (pmm_refcount(old) == 1) {       // остальные уже скопировали себе — страница наша
+        *pte = (*pte & ~PTE_COW) | PTE_RW;
+    } else {
+        u32 page = pmm_alloc_page();
+        if (!page)
+            return -1;
+        u8* d = (u8*)(uptr)page;
+        const u8* s = (const u8*)(uptr)old;
+        for (int k = 0; k < 4096; k++)
+            d[k] = s[k];
+        *pte = (*pte & ~(PTE_COW | ADDR_MASK)) | page | PTE_RW;
+        pmm_free_page(old);             // счётчик -1
+    }
+    flush_if_current(cr3, vaddr & ~0xFFFull);
+    return 0;
+}
+
+// снять отображение страницы (mmap): 0 — не было; иначе физический адрес,
+// *dirty — страницу писали (бит D)
+u32 vmm_unmap_page(u64 cr3, u64 vaddr, int* dirty) {
+    u64* pte = vmm_pte(cr3, vaddr, 0);
+    if (!pte || !(*pte & PTE_P))
+        return 0;
+    u32 page = (u32)(*pte & ADDR_MASK);
+    *dirty = (*pte & PTE_D) != 0;
+    *pte = 0;
+    flush_if_current(cr3, vaddr);
+    return page;
+}
+
+// отобразить готовую физическую страницу (mmap: страница кэша файла или своя)
+int vmm_map_page(u64 cr3, u64 vaddr, u32 page, int writable, int mshared) {
+    u64* pte = vmm_pte(cr3, vaddr, 1);
+    if (!pte)
+        return -1;
+    *pte = page | PTE_P | PTE_U | (writable ? PTE_RW : 0) | (mshared ? PTE_MSHARED : 0);
+    flush_if_current(cr3, vaddr);
+    return 0;
 }

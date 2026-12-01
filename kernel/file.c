@@ -412,3 +412,12 @@ int fd_ready(int slot, int fd) {
     }
     return -1;
 }
+
+// запись ФС открытого файла (для mmap): индекс или -1; *writable — открыт на запись
+int fd_file_entry(int slot, int fd, int* writable) {
+    if (fd_type(slot, fd) != FD_FILE)
+        return -1;
+    struct ofile* f = (struct ofile*)fds[slot][fd].obj;
+    *writable = f->writable;
+    return f->id;
+}

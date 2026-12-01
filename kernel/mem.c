@@ -6,8 +6,11 @@
 //   identity-картой и которые не отданы программам: [1 МБ, 1 ГБ) и
 //   [2 ГБ, 3 ГБ). Окно 1..2 ГБ — адреса программ, 3..4 ГБ — MMIO и
 //   framebuffer. Без E820 — старая куча 1..16 МБ.
-//   Битовая карта (1 — занято или нет памяти) лежит в начале первой
-//   подходящей области, её страницы отмечены занятыми.
+//   Битовая карта (1 — занято или нет памяти) и счётчики ссылок (u16 на
+//   страницу) лежат в начале первой подходящей области, их страницы
+//   отмечены занятыми. Счётчик нужен fork: одна физическая страница может
+//   стоять в нескольких адресных пространствах (копирование при записи,
+//   общая память) — освобождается она, когда счётчик дошёл до нуля.
 // Сегменты плоские (identity mapping), поэтому
 // физический адрес = виртуальный.
 // kmalloc/kfree: цельные блоки из страниц, в начале
@@ -31,6 +34,7 @@ struct e820 {
 } __attribute__((packed));
 
 static u8* bitmap;                      // бит i = 1: страница i занята или её нет
+static u16* refs;                       // сколько отображений / владельцев у страницы
 static u32 num_pages;                   // страниц с адреса 0 до верхней управляемой
 static u32 managed;                     // страниц под управлением (были свободны при старте)
 static u32 free_count;
@@ -60,8 +64,8 @@ static u64 top, first_lo, first_hi;
 static void note_range(u64 lo, u64 hi) {
     if (hi > top)
         top = hi;
-    if (!first_hi && hi - lo >= 64 * 1024)
-        first_lo = lo, first_hi = hi;   // здесь поселится битовая карта
+    if (!first_hi && hi - lo >= 4 * 1024 * 1024)
+        first_lo = lo, first_hi = hi;   // здесь поселятся битовая карта и счётчики
 }
 
 static void free_range(u64 lo, u64 hi) {
@@ -95,8 +99,12 @@ void mem_init(void) {
     }
     num_pages = (u32)(top / PAGE_SIZE);
     u32 bm_bytes = (num_pages + 7) / 8;
-    u32 bm_pages = (bm_bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+    u32 bm_round = (bm_bytes + PAGE_SIZE - 1) & ~(u32)(PAGE_SIZE - 1);
+    u32 meta_pages = (bm_round + num_pages * 2 + PAGE_SIZE - 1) / PAGE_SIZE;
     bitmap = (u8*)(uptr)first_lo;
+    refs = (u16*)(uptr)(first_lo + bm_round);
+    for (u32 i = 0; i < num_pages; i++)
+        refs[i] = 0;
     for (u32 i = 0; i < bm_bytes; i++)
         bitmap[i] = 0xFF;               // сначала всё занято
     free_count = 0;
@@ -116,7 +124,7 @@ void mem_init(void) {
             }
         }
     }
-    for (u32 i = 0; i < bm_pages; i++) {   // страницы самой карты
+    for (u32 i = 0; i < meta_pages; i++) { // страницы самой карты и счётчиков
         u32 idx = (u32)(first_lo / PAGE_SIZE) + i;
         if (!bit_test(idx)) {
             bit_set(idx);
@@ -125,14 +133,15 @@ void mem_init(void) {
     }
     managed = free_count;
     first_free = 0;
-    klog("mem: RAM %d MB in %d regions, managed %d MB (%d pages), bitmap %d KB at %p",
-         (int)(ram_bytes >> 20), regions, (int)(managed / 256), managed, (bm_bytes + 1023) / 1024, first_lo);
+    klog("mem: RAM %d MB in %d regions, managed %d MB (%d pages), bitmap+refs %d KB at %p",
+         (int)(ram_bytes >> 20), regions, (int)(managed / 256), managed, meta_pages * 4, first_lo);
 }
 
 u32 pmm_alloc_page(void) {
     for (u32 i = first_free; i < num_pages; i++) {
         if (!bit_test(i)) {
             bit_set(i);
+            refs[i] = 1;
             free_count--;
             first_free = i + 1;
             return i * PAGE_SIZE;
@@ -146,10 +155,27 @@ void pmm_free_page(u32 addr) {
     u32 i = addr / PAGE_SIZE;
     if (addr < WIN1_LO || i >= num_pages || !bit_test(i))
         return;
+    if (refs[i] > 1) {                  // страница ещё у кого-то (fork, общая память)
+        refs[i]--;
+        return;
+    }
+    refs[i] = 0;
     bit_clear(i);
     free_count++;
     if (i < first_free)
         first_free = i;
+}
+
+// ещё одна ссылка на занятую страницу (fork: та же страница у ребёнка)
+void pmm_ref(u32 addr) {
+    u32 i = addr / PAGE_SIZE;
+    if (i < num_pages && bit_test(i) && refs[i] < 0xFFFF)
+        refs[i]++;
+}
+
+u32 pmm_refcount(u32 addr) {
+    u32 i = addr / PAGE_SIZE;
+    return i < num_pages ? refs[i] : 0;
 }
 
 u32 mem_total_pages(void) {
@@ -175,8 +201,10 @@ static u32 alloc_run(u32 pages) {
         run = bit_test(i) ? 0 : run + 1;
         if (run == pages) {
             u32 first = i + 1 - pages;
-            for (u32 j = first; j <= i; j++)
+            for (u32 j = first; j <= i; j++) {
                 bit_set(j);
+                refs[j] = 1;
+            }
             free_count -= pages;
             if (first == first_free)
                 first_free = i + 1;

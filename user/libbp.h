@@ -54,6 +54,10 @@ typedef unsigned char      u8;
 #define SYS_SYSCTL  44
 #define SYS_SIGACTION 45
 #define SYS_SIGRETURN 46
+#define SYS_FORK    47
+#define SYS_EXEC    48
+#define SYS_MMAP    49
+#define SYS_MUNMAP  50
 
 #define STDIN  0
 #define STDOUT 1
@@ -162,6 +166,22 @@ typedef void (*sighandler_t)(int);
 sighandler_t signal(int sig, sighandler_t fn);              // -> прежний обработчик
 sighandler_t sigaction(int sig, sighandler_t fn, int flags);
 int   kill(int pid, int sig);           // 0 или <0 (нет процесса)
+
+// fork: копия процесса (страницы общие до первой записи) — родителю pid ребёнка, ребёнку 0.
+// exec: заменить программу в этом процессе (pid, дескрипторы, каталог остаются);
+// возвращается только при ошибке
+int   fork(void);
+int   exec(const char* path, char** argv);
+
+// mmap: файл или память в адресное пространство; страницы — по требованию
+#define PROT_READ   1
+#define PROT_WRITE  2
+#define MAP_SHARED  1                   // изменения видны другим (и попадают в файл)
+#define MAP_PRIVATE 2                   // своя копия
+#define MAP_ANON    0x20                // без файла: нули
+#define MAP_FAILED  ((void*)-1)
+void* mmap(void* addr, u64 len, int prot, int flags, int fd, u64 off);   // MAP_FAILED — ошибка
+int   munmap(void* addr, u64 len);      // снять область целиком (addr — её начало)
 const char* signame(int sig);           // "INT", "TERM", ...
 int   signum(const char* name);         // "INT", "SIGINT", "2" -> 2; -1 — нет такого
 

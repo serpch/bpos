@@ -45,6 +45,18 @@ int* task_restarting(void);
 u64  task_signal_default(struct frame* f, int sig);
 void task_ps(void);
 
+// образ программы, загруженный elf_load (elf.c)
+struct elf_image {
+    u64  cr3, entry, rsp, argv, brk;
+    char name[16];
+};
+int  elf_load(const char* path, int cwd, int argc, char** argv, struct elf_image* out);
+long task_fork(struct frame* f);        // pid ребёнка (у ребёнка вызов вернёт 0) или <0
+long task_exec(struct frame* f, const char* path, int argc, char** argv);   // 0 или <0 (процесс прежний)
+long task_mmap(u64 len, u32 prot, u32 flags, int fd, u32 off);
+int  task_munmap(u64 addr);
+int  task_page_fault(u64 addr, u64 err);    // 0 — исправлено, 1 — нет, -1 — нет памяти
+
 int  task_catches_intr(int pid);
 void task_set_catch_intr(int pid);
 int  task_cwd_of_pid(int pid);

@@ -172,6 +172,35 @@ int wait(int pid, int* status, int flags) {
     return (int)syscall3(SYS_WAIT, (u64)pid, (u64)status, (u64)flags);
 }
 
+static u64 syscall6(u64 n, u64 a, u64 b, u64 c, u64 d, u64 e, u64 f) {
+    u64 ret;
+    register u64 r10 __asm__("r10") = d;
+    register u64 r8 __asm__("r8") = e;
+    register u64 r9 __asm__("r9") = f;
+    __asm__ volatile("int $0x80"
+                     : "=a"(ret)
+                     : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
+                     : "memory");
+    return ret;
+}
+
+int fork(void) {
+    return (int)syscall3(SYS_FORK, 0, 0, 0);
+}
+
+int exec(const char* path, char** argv) {
+    return (int)syscall3(SYS_EXEC, (u64)path, (u64)argv, 0);
+}
+
+void* mmap(void* addr, u64 len, int prot, int flags, int fd, u64 off) {
+    long r = (long)syscall6(SYS_MMAP, (u64)addr, len, (u64)prot, (u64)flags, (u64)fd, off);
+    return r < 0 ? MAP_FAILED : (void*)r;
+}
+
+int munmap(void* addr, u64 len) {
+    return (int)syscall3(SYS_MUNMAP, (u64)addr, len, 0);
+}
+
 int kill(int pid, int sig) {
     return (int)syscall3(SYS_KILL, (u64)pid, (u64)sig, 0);
 }

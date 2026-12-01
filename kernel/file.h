@@ -55,6 +55,7 @@ int  fd_openpty(int slot, int fds[2]);      // мастер, подчинённ�
 int  fd_ready(int slot, int fd);            // POLLIN | POLLOUT | POLLHUP; -1 — нет дескриптора
 struct tty* fd_tty(int slot, int fd, int* master);   // терминал дескриптора или 0
 int  fd_isatty(int slot, int fd);
+int  fd_file_entry(int slot, int fd, int* writable);   // запись ФС файла (mmap) или -1
 void fd_close_all(int slot);                // при завершении процесса (изменённые файлы сохраняются)
 
 #endif

@@ -647,6 +647,12 @@ int fs_open_entry(const char* path, int cwd, int create, int trunc) {
     return id;
 }
 
+// ещё одна ссылка на уже открытую запись (mmap держит файл после close)
+void fs_ref_entry(int id) {
+    if (id >= 0 && id < fs_num && opens[id])
+        opens[id]++;
+}
+
 void fs_close_entry(int id) {
     if (id < 0 || id >= fs_num || !opens[id])
         return;

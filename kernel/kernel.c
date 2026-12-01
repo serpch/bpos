@@ -35,7 +35,7 @@ static void ok(void) {
 void kmain(void) {
     serial_init();                      // журнал в COM1 — с первой строки
     vga_clear(vga_attr(VGA_LIGHT_GRAY, VGA_BLACK));
-    klog("BpOS v3.5 starting, serial log %s", serial_present() ? "on COM1" : "off");
+    klog("BpOS v3.6 starting, serial log %s", serial_present() ? "on COM1" : "off");
 
     vga_print("========================================\n", vga_attr(VGA_DARK_GRAY, VGA_BLACK));
     vga_print(" " BPOS_VERSION "\n",vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
@@ -79,6 +79,13 @@ void kmain(void) {
     step("Tasks: pid 0 = kernel, scheduler on IRQ0... ");
     vmm_init();
     task_init();
+    // CR0.WP: ядро тоже не может писать в страницы только для чтения — запись
+    // в общую после fork страницу мимо task_prepare_user станет ошибкой, а не порчей
+    {
+        u64 cr0;
+        __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
+        __asm__ volatile("mov %0, %%cr0" :: "r"(cr0 | (1ull << 16)));
+    }
     ok();
 
     step("Mounting BFS4 (LBA 1024)... ");

@@ -31,7 +31,7 @@ mkdir -p build
 # --- ядро: точка входа (asm) + стабы прерываний (asm) + C-код ---
 "$NASM" -f elf64 kernel/kernel_entry.asm -o build/kernel_entry.o
 "$NASM" -f elf64 kernel/interrupts.asm -o build/interrupts.o
-KERNEL_SRC="net/e1000 net/net net/arp net/ip net/icmp net/udp net/dhcp net/dns net/tcp vga klog rtc speaker idt gdt task vmm syscall file appwin elf pit event pci gfx mouse gui keyboard mem ata bcache fs tty signal shell kernel"
+KERNEL_SRC="net/e1000 net/net net/arp net/ip net/icmp net/udp net/dhcp net/dns net/tcp vga klog rtc speaker idt gdt task vmm syscall file appwin elf pit event pci gfx mouse gui keyboard mem ata bcache fs tty signal mmap shell kernel"
 KERNEL_OBJ=""
 for name in $KERNEL_SRC; do
     mkdir -p "build/$(dirname "$name")"

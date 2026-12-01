@@ -201,13 +201,12 @@ static u64 dispatch(struct frame* f) {
         u64 addr = 0;
         if (v == 14) {
             __asm__ volatile("mov %%cr2, %0" : "=r"(addr));
-            if (!(f->err & 1)) {        // страницы нет (не нарушение прав): может, куча или стек
-                int r = task_demand_page(addr);
-                if (r == 0)
-                    return (u64)(uptr)f;    // страница выделена — повторить инструкцию
-                if (r < 0)
-                    return task_fault_code(f, "out of memory", addr, -12);
-            }
+            // страницы нет (куча, стек, mmap) или запись в общую после fork (копия)
+            int r = task_page_fault(addr, f->err);
+            if (r == 0)
+                return (u64)(uptr)f;        // исправлено — повторить инструкцию
+            if (r < 0)
+                return task_fault_code(f, "out of memory", addr, -12);
         }
         return task_fault(f, exc_names[v], addr);   // программа умирает, ОС живёт
     }

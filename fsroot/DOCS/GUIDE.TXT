@@ -15,6 +15,7 @@ Programs live in /BIN and run by name:
   ps, mem, df, dmesg, ifconfig   system information
   du [-s] DIR, fsck [-f]         disk usage, file system check
   memhog MB [-s], memhog -r KB   use heap / stack memory (pages on demand)
+  forktest, shmdemo, mcat FILE   fork (copy-on-write), shared memory, cat via mmap
   edit F, snake    full-screen editor and game
 
 Pipes and redirection:

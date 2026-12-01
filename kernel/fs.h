@@ -41,7 +41,8 @@ int  fs_exists(const char* path, int cwd);         // существует ли 
 
 // открытый файл: индекс записи; читать и писать — по блокам через кэш
 int  fs_open_entry(const char* path, int cwd, int create, int trunc);   // индекс или FS_E_*
-void fs_close_entry(int id);            // последнее закрытие удалённого файла освобождает блоки
+void fs_close_entry(int id);
+void fs_ref_entry(int id);              // +1 к открытию (mmap), пара — fs_close_entry            // последнее закрытие удалённого файла освобождает блоки
 long fs_pread(int id, u32 off, void* buf, u32 len);         // байт прочитано или FS_E_*
 long fs_pwrite(int id, u32 off, const void* buf, u32 len);  // байт записано или FS_E_*
 u32  fs_entry_size(int id);

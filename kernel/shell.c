@@ -575,7 +575,8 @@ static int run_builtin(int argc, char** argv) {
         vga_print("        RTC, PC speaker, COM1 log, IST for #DF,\n", a);
         vga_print("        e1000 (IRQ), ARP, IPv4, ICMP, UDP, DHCP, DNS, loopback,\n", a);
         vga_print("        TCP client + server (listen/accept), spawn/wait/kill,\n", a);
-        vga_print("        tty/pty, poll, signals (handlers, stop/cont, SIGCHLD)\n", a);
+        vga_print("        tty/pty, poll, signals (handlers, stop/cont, SIGCHLD),\n", a);
+        vga_print("        E820, demand paging, fork (copy-on-write), exec, mmap\n", a);
     } else if (str_eq(c, "reboot")) {
         vga_print("rebooting...\n", ATTR_ERR);
         fs_sync();
