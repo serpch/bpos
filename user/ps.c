@@ -4,7 +4,7 @@
 int main(void) {
     static const char* const states[] = { "free", "ready", "run", "sleep", "zombie", "input", "stop" };
     proc_info p;
-    printf("  PID  PPID STATE    CPU(s)  HEAP(KB) NAME\n");
+    printf("  PID  PPID STATE    CPU(s)   RSS(KB) NAME\n");
     for (int i = 0;; i++) {
         long r = sysinfo(SI_PROC, (u64)i, &p, sizeof(p));
         if (r == -2)

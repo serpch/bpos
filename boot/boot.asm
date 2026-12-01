@@ -13,6 +13,8 @@
 CHUNK           equ 64              ; секторов за один вызов INT 13h (32 КБ)
 KERNEL_ADDR     equ 0x7E00          ; куда грузить ядро (сразу после бутсектора)
 FONT_ADDR       equ 0x1000          ; копия шрифта 8x16 из VGA BIOS (4 КБ)
+E820_COUNT      equ 0x500           ; число записей карты памяти (u16)
+E820_BUF        equ 0x504           ; записи E820 по 24 байта, не больше 32
 
 start:
     cli
@@ -84,6 +86,30 @@ start:
     rep movsb
     pop ds
 
+    ; --- карта памяти BIOS: INT 15h EAX=E820h, записи по 24 байта ---
+    ; [base u64][length u64][type u32][attr u32] -> 0000:0504, число записей (u16) -> 0000:0500
+    xor ax, ax
+    mov es, ax
+    mov di, E820_BUF
+    xor ebx, ebx                    ; продолжение = 0: первая запись
+    mov [E820_COUNT], bx
+.e820:
+    mov eax, 0xE820
+    mov edx, 0x534D4150             ; 'SMAP'
+    mov ecx, 24
+    mov dword [es:di + 20], 1       ; attr по умолчанию — «запись действительна»
+    int 0x15
+    jc .e820_done                   ; не поддерживается или конец
+    cmp eax, 0x534D4150
+    jne .e820_done
+    add di, 24
+    inc word [E820_COUNT]
+    cmp word [E820_COUNT], 32
+    jae .e820_done
+    test ebx, ebx                   ; 0 — это была последняя
+    jnz .e820
+.e820_done:
+
     ; --- открываем линию A20 (быстрый метод, порт 0x92) ---
     in al, 0x92
     or al, 00000010b                ; бит 1 = A20 enable
@@ -134,7 +160,7 @@ dap_seg:
 dap_lba:
     dq 1                            ; стартовый LBA (0 — это мы)
 
-msg_boot     db "BpOS v3.4: bootloader started", 13, 10, 0
+msg_boot     db "BpOS v3.5: bootloader started", 13, 10, 0
 msg_ok       db "Kernel loaded, entering protected mode...", 13, 10, 0
 msg_disk_err db "DISK READ ERROR!", 13, 10, 0
 

@@ -72,7 +72,8 @@ u64 signal_deliver(u64 rsp) {
     // кадр на стек процесса: [адрес возврата][кадр 176 байт], rsp ≡ 8 (mod 16), как после call
     u64 frame_at = (f->rsp - RED_ZONE - FRAME_SIZE) & ~0xFull;
     u64 ret_at = frame_at - 8;
-    if (!s->restorer || !user_ptr_ok(cur_cr3(), ret_at, FRAME_SIZE + 8)) {
+    if (!s->restorer || task_prepare_user(ret_at, FRAME_SIZE + 8) != 0 ||
+        !user_ptr_ok(cur_cr3(), ret_at, FRAME_SIZE + 8)) {
         klog("signal: pid %d: no room for signal frame, killed", task_current_pid());
         return task_signal_default(f, SIGKILL);
     }

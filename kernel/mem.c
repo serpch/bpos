@@ -1,69 +1,186 @@
 // ============================================
 // BpOS — менеджер памяти
-// pmm: bitmap-аллокатор физических страниц 4 КБ
-//      в фиксированной куче 1 МБ .. 16 МБ.
+// pmm: bitmap-аллокатор физических страниц 4 КБ по карте памяти BIOS.
+//   Загрузчик кладёт записи E820 в 0x504 (число — в 0x500). Ядро берёт
+//   области типа 1 (usable), обрезанные до окон, которые оно видит
+//   identity-картой и которые не отданы программам: [1 МБ, 1 ГБ) и
+//   [2 ГБ, 3 ГБ). Окно 1..2 ГБ — адреса программ, 3..4 ГБ — MMIO и
+//   framebuffer. Без E820 — старая куча 1..16 МБ.
+//   Битовая карта (1 — занято или нет памяти) лежит в начале первой
+//   подходящей области, её страницы отмечены занятыми.
 // Сегменты плоские (identity mapping), поэтому
 // физический адрес = виртуальный.
 // kmalloc/kfree: цельные блоки из страниц, в начале
-// блока хранится 4-байтовый заголовок с числом страниц.
+// блока хранится заголовок с числом страниц.
 // ============================================
 
 #include "mem.h"
 #include "vga.h"
+#include "klog.h"
 
-#define PMM_START 0x100000          // 1 МБ
-#define PMM_END   0x1000000         // 16 МБ (back buffer GUI ~1.9 МБ)
-#define NUM_PAGES ((PMM_END - PMM_START) / PAGE_SIZE)   // 3840 страниц
+#define E820_COUNT ((volatile u16*)0x500)
+#define E820_BUF   ((const struct e820*)0x504)
+#define WIN1_LO    0x100000ull          // 1 МБ
+#define WIN1_HI    0x40000000ull        // 1 ГБ
+#define WIN2_LO    0x80000000ull        // 2 ГБ
+#define WIN2_HI    0xC0000000ull        // 3 ГБ
 
-static u8 bitmap[NUM_PAGES / 8];    // бит i = 1: страница i занята
+struct e820 {
+    u64 base, len;
+    u32 type, attr;
+} __attribute__((packed));
+
+static u8* bitmap;                      // бит i = 1: страница i занята или её нет
+static u32 num_pages;                   // страниц с адреса 0 до верхней управляемой
+static u32 managed;                     // страниц под управлением (были свободны при старте)
+static u32 free_count;
+static u32 first_free;                  // подсказка: ниже свободных нет
+static u64 ram_bytes;                   // RAM по E820 (usable)
+static u32 regions;
 
 static void bit_set(u32 i)   { bitmap[i / 8] |=  (u8)(1 << (i % 8)); }
 static void bit_clear(u32 i) { bitmap[i / 8] &= (u8)~(1 << (i % 8)); }
 static int  bit_test(u32 i)  { return (bitmap[i / 8] >> (i % 8)) & 1; }
 
+// пересечение области с окнами ядра: вызвать fn для каждого куска
+static void clip(u64 b, u64 e, void (*fn)(u64, u64)) {
+    static const u64 win[2][2] = { { WIN1_LO, WIN1_HI }, { WIN2_LO, WIN2_HI } };
+    for (int w = 0; w < 2; w++) {
+        u64 lo = b > win[w][0] ? b : win[w][0];
+        u64 hi = e < win[w][1] ? e : win[w][1];
+        lo = (lo + PAGE_SIZE - 1) & ~(u64)(PAGE_SIZE - 1);
+        hi &= ~(u64)(PAGE_SIZE - 1);
+        if (lo < hi)
+            fn(lo, hi);
+    }
+}
+
+static u64 top, first_lo, first_hi;
+
+static void note_range(u64 lo, u64 hi) {
+    if (hi > top)
+        top = hi;
+    if (!first_hi && hi - lo >= 64 * 1024)
+        first_lo = lo, first_hi = hi;   // здесь поселится битовая карта
+}
+
+static void free_range(u64 lo, u64 hi) {
+    for (u64 a = lo; a < hi; a += PAGE_SIZE) {
+        u32 i = (u32)(a / PAGE_SIZE);
+        if (bit_test(i)) {
+            bit_clear(i);
+            free_count++;
+        }
+    }
+}
+
 void mem_init(void) {
-    for (u32 i = 0; i < NUM_PAGES / 8; i++)
-        bitmap[i] = 0;
+    u32 n = *E820_COUNT;
+    const struct e820* m = E820_BUF;
+    static struct e820 fallback = { 0x100000, 0xF00000, 1, 1 };    // без E820: 1..16 МБ
+    if (n == 0 || n > 32) {
+        m = &fallback;
+        n = 1;
+    }
+    top = first_lo = first_hi = 0;
+    ram_bytes = 0;
+    regions = 0;
+    for (u32 k = 0; k < n; k++) {
+        klog("e820: %p len %p type %d", m[k].base, m[k].len, m[k].type);
+        if (m[k].type != 1)
+            continue;
+        ram_bytes += m[k].len;
+        regions++;
+        clip(m[k].base, m[k].base + m[k].len, note_range);
+    }
+    num_pages = (u32)(top / PAGE_SIZE);
+    u32 bm_bytes = (num_pages + 7) / 8;
+    u32 bm_pages = (bm_bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+    bitmap = (u8*)(uptr)first_lo;
+    for (u32 i = 0; i < bm_bytes; i++)
+        bitmap[i] = 0xFF;               // сначала всё занято
+    free_count = 0;
+    for (u32 k = 0; k < n; k++)
+        if (m[k].type == 1)
+            clip(m[k].base, m[k].base + m[k].len, free_range);
+    // E820 может перекрываться: занятые (не 1) области — снова занять
+    for (u32 k = 0; k < n; k++) {
+        if (m[k].type == 1)
+            continue;
+        u64 b = m[k].base & ~(u64)(PAGE_SIZE - 1), e = m[k].base + m[k].len;
+        for (u64 a = b; a < e && a < top; a += PAGE_SIZE) {
+            u32 i = (u32)(a / PAGE_SIZE);
+            if (!bit_test(i)) {
+                bit_set(i);
+                free_count--;
+            }
+        }
+    }
+    for (u32 i = 0; i < bm_pages; i++) {   // страницы самой карты
+        u32 idx = (u32)(first_lo / PAGE_SIZE) + i;
+        if (!bit_test(idx)) {
+            bit_set(idx);
+            free_count--;
+        }
+    }
+    managed = free_count;
+    first_free = 0;
+    klog("mem: RAM %d MB in %d regions, managed %d MB (%d pages), bitmap %d KB at %p",
+         (int)(ram_bytes >> 20), regions, (int)(managed / 256), managed, (bm_bytes + 1023) / 1024, first_lo);
 }
 
 u32 pmm_alloc_page(void) {
-    for (u32 i = 0; i < NUM_PAGES; i++) {
+    for (u32 i = first_free; i < num_pages; i++) {
         if (!bit_test(i)) {
             bit_set(i);
-            return PMM_START + i * PAGE_SIZE;
+            free_count--;
+            first_free = i + 1;
+            return i * PAGE_SIZE;
         }
     }
+    first_free = num_pages;
     return 0;
 }
 
 void pmm_free_page(u32 addr) {
-    if (addr < PMM_START || addr >= PMM_END)
+    u32 i = addr / PAGE_SIZE;
+    if (addr < WIN1_LO || i >= num_pages || !bit_test(i))
         return;
-    bit_clear((addr - PMM_START) / PAGE_SIZE);
+    bit_clear(i);
+    free_count++;
+    if (i < first_free)
+        first_free = i;
 }
 
 u32 mem_total_pages(void) {
-    return NUM_PAGES;
+    return managed;
 }
 
 u32 mem_free_pages(void) {
-    u32 n = 0;
-    for (u32 i = 0; i < NUM_PAGES; i++)
-        if (!bit_test(i))
-            n++;
-    return n;
+    return free_count;
+}
+
+u32 mem_ram_mb(void) {
+    return (u32)(ram_bytes >> 20);
+}
+
+u32 mem_regions(void) {
+    return regions;
 }
 
 // --- kmalloc: ищем непрерывный прогон свободных страниц (first-fit) ---
 static u32 alloc_run(u32 pages) {
     u32 run = 0;
-    for (u32 i = 0; i < NUM_PAGES; i++) {
+    for (u32 i = first_free; i < num_pages; i++) {
         run = bit_test(i) ? 0 : run + 1;
         if (run == pages) {
             u32 first = i + 1 - pages;
             for (u32 j = first; j <= i; j++)
                 bit_set(j);
-            return PMM_START + first * PAGE_SIZE;
+            free_count -= pages;
+            if (first == first_free)
+                first_free = i + 1;
+            return first * PAGE_SIZE;
         }
     }
     return 0;
@@ -97,24 +214,24 @@ void kfree(void* ptr) {
         return;
     u32 addr = (u32)((uptr)ptr - KMALLOC_HDR);
     u32 pages = *(u32*)(uptr)addr;
-    u32 first = (addr - PMM_START) / PAGE_SIZE;
-    for (u32 i = first; i < first + pages; i++)
-        bit_clear(i);
+    pmm_free_pages(addr, pages);
 }
 
 // --- вывод статистики ---
 void mem_print_stats(void) {
     u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
     u8 num = vga_attr(VGA_YELLOW, VGA_BLACK);
-    u32 free_pages = mem_free_pages();
-    vga_print("heap: 1MB..16MB, page 4KB\n", attr);
-    vga_print("pages total: ", attr);
-    vga_print_dec(mem_total_pages(), num);
+    vga_print("RAM ", attr);
+    vga_print_dec(mem_ram_mb(), num);
+    vga_print(" MB (E820), managed ", attr);
+    vga_print_dec(managed / 256, num);
+    vga_print(" MB, page 4KB\npages total: ", attr);
+    vga_print_dec(managed, num);
     vga_print(", free: ", attr);
-    vga_print_dec(free_pages, num);
+    vga_print_dec(free_count, num);
     vga_print(" (", attr);
-    vga_print_dec(free_pages * PAGE_SIZE / 1024, num);
-    vga_print(" KB)\n", attr);
+    vga_print_dec(free_count / 256, num);
+    vga_print(" MB)\n", attr);
 }
 
 // --- самотест: выделяем и освобождаем блоки разных размеров ---

@@ -1,7 +1,7 @@
-// sort [-r] [ФАЙЛ] — строки по алфавиту (-r — в обратном порядке); без файла — stdin
+// sort [-r] [ФАЙЛ] — строки по алфавиту (-r — в обратном порядке); без файла — stdin.
+// Все строки держит в куче: массив указателей растёт удвоением (realloc),
+// поэтому предел — память процесса (куча до 256 МБ, страницы по требованию).
 #include "libbp.h"
-
-#define MAXLINES 4000
 
 int main(int argc, char** argv) {
     int rev = 0, i = 1;
@@ -14,14 +14,23 @@ int main(int argc, char** argv) {
         printf("sort: %s: %s\n", argv[i], strerror(fd));
         return 1;
     }
-    char** lines = (char**)malloc(sizeof(char*) * MAXLINES);
-    int n = 0;
+    int cap = 4096, n = 0;
+    char** lines = (char**)malloc(sizeof(char*) * (u64)cap);
     reader r;
     reader_init(&r, fd);
     char buf[512];
     long len;
-    while (n < MAXLINES && (len = reader_line(&r, buf, sizeof(buf))) >= 0) {
-        lines[n] = (char*)malloc((u64)len + 1);
+    while ((len = reader_line(&r, buf, sizeof(buf))) >= 0) {
+        if (n == cap) {
+            cap *= 2;
+            lines = (char**)realloc(lines, sizeof(char*) * (u64)cap);
+        }
+        if (lines)
+            lines[n] = (char*)malloc((u64)len + 1);
+        if (!lines || !lines[n]) {
+            fdprintf(STDERR, "sort: out of memory after %d lines\n", n);
+            return 1;
+        }
         strcpy(lines[n], buf);
         n++;
     }

@@ -8,7 +8,7 @@
 
 enum { T_FREE = 0, T_READY, T_RUNNING, T_SLEEPING, T_ZOMBIE, T_WAIT_INPUT };
 
-#define HEAP_LIMIT (4ull * 1024 * 1024)  // куча процесса (sbrk) — до 4 МБ
+#define HEAP_LIMIT (256ull * 1024 * 1024)    // куча процесса (sbrk) — до 256 МБ, страницы по требованию
 
 void task_init(void);                   // текущий поток kmain() становится pid 0
 // pid или -1; arg0/arg1 попадут в rdi/rsi (argc, argv), brk — начало кучи
@@ -21,6 +21,9 @@ u64  task_yield(struct frame* f);
 u64  task_sleep(struct frame* f, u32 ms);
 u64  task_exit(struct frame* f, int code);
 u64  task_fault(struct frame* f, const char* what, u64 addr);   // исключение в ring 3
+u64  task_fault_code(struct frame* f, const char* what, u64 addr, int code);
+int  task_demand_page(u64 vaddr);       // #PF: 0 — страница выделена, 1 — адрес не в куче/стеке, -1 — нет памяти
+int  task_prepare_user(u64 ptr, u64 len);   // ядро будет трогать память процесса: 0 или -1
 u64  task_wait_input(struct frame* f);  // уснуть до ввода и повторить вызов
 void task_wake_input(void);             // пришёл ввод с консоли
 u64  task_sbrk(long incr);              // старый brk или (u64)-1
@@ -52,7 +55,7 @@ void task_poll_done(void);
 
 struct task_info {
     int  pid, parent, state;
-    u32  ticks, mem;                    // процессорное время (тики), куча (байт)
+    u32  ticks, mem;                    // процессорное время (тики), RSS — занято страниц (байт)
     char name[16];
 };
 int  task_info(int slot, struct task_info* o);

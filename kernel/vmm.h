@@ -7,7 +7,7 @@
 #define USER_BASE      0x40000000ull
 #define USER_END       0x80000000ull
 #define USER_STACK_TOP 0x7FFFF000ull
-#define USER_STACK_SIZE (16 * 1024)
+#define USER_STACK_MAX (8ull * 1024 * 1024)    // стек растёт вниз по требованию до 8 МБ
 
 // общие отображения: шрифт BIOS (только чтение) и буферы окон программ
 #define FONT_VADDR     0x5FFFF000ull
@@ -22,5 +22,6 @@ void vmm_unmap_shared(u64 cr3, u64 vaddr);
 u64  vmm_lookup(u64 cr3, u64 vaddr);    // физический адрес страницы или 0
 void vmm_destroy(u64 cr3);              // освободить всё пространство пользователя
 int  user_ptr_ok(u64 cr3, u64 ptr, u64 len);
+u32  vmm_user_pages(u64 cr3);           // страниц процесса (без общих) — RSS
 
 #endif

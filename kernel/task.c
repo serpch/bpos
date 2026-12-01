@@ -244,18 +244,43 @@ int task_current_slot(void) {
 }
 
 // куча процесса: отобразить страницы под [brk, brk+incr), вернуть старый brk
+// куча: только сдвинуть границу; страницы появятся при первом обращении (#PF)
 u64 task_sbrk(long incr) {
     struct task* t = &tasks[cur];
     if (cur == 0 || incr < 0)
         return (u64)-1;
     u64 old = t->brk, want = t->brk + (u64)incr;
-    if (want > t->brk_base + HEAP_LIMIT || want > USER_STACK_TOP - USER_STACK_SIZE)
+    if (want > t->brk_base + HEAP_LIMIT || want > FONT_VADDR)
         return (u64)-1;
-    for (u64 p = (old + 4095) & ~0xFFFull; p < want; p += 4096)
-        if (vmm_map_user(t->cr3, p) != 0)
-            return (u64)-1;
     t->brk = want;
     return old;
+}
+
+// ошибка страницы по адресу vaddr в текущем процессе: внутри кучи или стека —
+// выделить обнулённую страницу. 0 — готово, 1 — адрес чужой, -1 — нет памяти
+int task_demand_page(u64 vaddr) {
+    struct task* t = &tasks[cur];
+    if (cur == 0)
+        return 1;
+    u64 page = vaddr & ~0xFFFull;
+    int in_heap = page >= (t->brk_base & ~0xFFFull) && page < ((t->brk + 4095) & ~0xFFFull);
+    int in_stack = page >= USER_STACK_TOP - USER_STACK_MAX && page < USER_STACK_TOP;
+    if (!in_heap && !in_stack)
+        return 1;
+    return vmm_map_user(t->cr3, page) == 0 ? 0 : -1;
+}
+
+// перед тем как ядро прочитает или запишет буфер процесса: отобразить
+// недостающие страницы кучи и стека; 0 — можно, -1 — адрес плохой или нет памяти
+int task_prepare_user(u64 ptr, u64 len) {
+    if (cur == 0 || len == 0)
+        return 0;
+    if (ptr < USER_BASE || ptr >= USER_END || len > USER_END - ptr)
+        return -1;
+    for (u64 p = ptr & ~0xFFFull; p < ptr + len; p += 4096)
+        if (!vmm_lookup(tasks[cur].cr3, p) && task_demand_page(p) != 0)
+            return -1;
+    return 0;
 }
 
 u64 task_exit(struct frame* f, int code) {
@@ -279,6 +304,10 @@ static void print_hex64(u64 v, u8 attr) {
 }
 
 u64 task_fault(struct frame* f, const char* what, u64 addr) {
+    return task_fault_code(f, what, addr, -1);
+}
+
+u64 task_fault_code(struct frame* f, const char* what, u64 addr, int code) {
     struct task* t = &tasks[cur];
     console_newline_if_needed();
     vga_print("[pid ", ERR);
@@ -296,7 +325,7 @@ u64 task_fault(struct frame* f, const char* what, u64 addr) {
     vga_print("]\n", ERR);
     shell_output_interrupted();
     klog("proc: pid %d %s killed: %s at rip %p addr %p", t->pid, t->name, what, f->rip, addr);
-    t->exit_code = -1;
+    t->exit_code = code;
     t->reported = 1;
     t->state = T_ZOMBIE;
     tty_task_exited(t->pid);
@@ -581,7 +610,7 @@ int task_info(int i, struct task_info* o) {
     o->parent = t->parent;
     o->state = t->stopped && t->state != T_ZOMBIE ? 6 : t->state;   // 6 — остановлен
     o->ticks = t->ticks;
-    o->mem = (u32)(t->brk - t->brk_base);
+    o->mem = vmm_user_pages(t->cr3) * 4096;   // RSS: реально занятые страницы
     for (int k = 0; k < 16; k++)
         o->name[k] = t->name[k];
     return 0;

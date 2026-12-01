@@ -3,8 +3,8 @@
 // Программа линкуется на адреса пространства пользователя
 // (0x40000000.., см. user/link.ld). Для каждого сегмента PT_LOAD
 // выделяются обнулённые страницы, копируется filesz байт, остаток
-// до memsz остаётся нулями (.bss). Стек — USER_STACK_SIZE под
-// USER_STACK_TOP.
+// до memsz остаётся нулями (.bss). Стек — одна страница под USER_STACK_TOP,
+// дальше он растёт сам: ошибка страницы ниже — task_demand_page (до 8 МБ).
 // ============================================
 
 #include "types.h"
@@ -34,7 +34,7 @@ struct elf64_phdr {
 static int load_segment(u64 cr3, const u8* file, u32 file_size, const struct elf64_phdr* ph) {
     if (ph->memsz == 0)
         return 0;
-    if (ph->vaddr < USER_BASE || ph->memsz > USER_STACK_TOP - USER_STACK_SIZE - ph->vaddr)
+    if (ph->vaddr < USER_BASE || ph->memsz > USER_STACK_TOP - USER_STACK_MAX - ph->vaddr)
         return -1;                      // сегмент вне пространства пользователя
     if (ph->filesz > ph->memsz || ph->offset > file_size || ph->filesz > file_size - ph->offset)
         return -1;
@@ -116,11 +116,10 @@ int proc_spawn(const char* path, int cwd, int argc, char** argv) {
             image_end = ph[i].vaddr + ph[i].memsz;
     }
     u64 brk = (image_end + 4095) & ~0xFFFull;   // куча начинается за образом
-    for (u64 va = USER_STACK_TOP - USER_STACK_SIZE; va < USER_STACK_TOP; va += 4096)
-        if (vmm_map_user(cr3, va) != 0) {
-            vmm_destroy(cr3);
-            goto out;
-        }
+    if (vmm_map_user(cr3, USER_STACK_TOP - 4096) != 0) {   // верх стека: тут argv
+        vmm_destroy(cr3);
+        goto out;
+    }
     // шрифт BIOS 8x16 (страница 0x1000) — только для чтения, для libgui
     if (vmm_map_shared(cr3, FONT_VADDR, 0x1000, 0) != 0) {
         vmm_destroy(cr3);

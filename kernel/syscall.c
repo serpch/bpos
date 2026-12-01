@@ -77,7 +77,8 @@ static u64 current_cr3(void) {
 }
 
 static int user_ok(u64 ptr, u64 len) {
-    return len == 0 || user_ptr_ok(current_cr3(), ptr, len);
+    // страницы кучи и стека выделяются по требованию: дотронуться за процесс
+    return len == 0 || (task_prepare_user(ptr, len) == 0 && user_ptr_ok(current_cr3(), ptr, len));
 }
 
 // скопировать строку из памяти процесса (с проверкой каждого байта)
@@ -540,6 +541,10 @@ u64 syscall_dispatch(struct frame* f) {
             ((u32*)(uptr)b)[0] = mem_total_pages();
             ((u32*)(uptr)b)[1] = mem_free_pages();
             ((u32*)(uptr)b)[2] = PAGE_SIZE;
+            if (len >= 20) {
+                ((u32*)(uptr)b)[3] = mem_ram_mb();
+                ((u32*)(uptr)b)[4] = mem_regions();
+            }
             r = 0;
             break;
         case 3: {                       // SI_DISK: см. fs_info

@@ -436,8 +436,8 @@ static void cmd_help(void) {
     printf("built-in: %scd pwd exit help echo kill sleep clear jobs fg bg uptime date\n", hi);
     printf("          beep version reboot halt gui%s\n", no);
     printf("programs: %sany name from /BIN: ls cat wc grep head tail sort more cp mv rm\n", hi);
-    printf("          mkdir rmdir touch ps mem df du fsck dmesg ifconfig ping nslookup wget nc\n");
-    printf("          httpd telnetd edit snake clock paint life calc play sh%s\n", no);
+    printf("          mkdir rmdir touch ps mem memhog df du fsck dmesg ifconfig ping nslookup\n");
+    printf("          wget nc httpd telnetd edit snake clock paint life calc play yes sh%s\n", no);
     printf("syntax:   %scmd args | cmd > FILE  >> FILE  < FILE  &  ;  $?  \"quoted\"%s\n", hi, no);
     printf("keys:     %s<- -> Home End Del, Up/Down history, Tab completion, Ctrl+L%s\n", hi, no);
     printf("jobs:     %sCtrl+C interrupt, Ctrl+Z stop, fg/bg [%%N], jobs, kill [-SIG] %%N%s\n", hi, no);

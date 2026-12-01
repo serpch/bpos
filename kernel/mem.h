@@ -12,6 +12,8 @@ u32   pmm_alloc_pages(u32 n);       // n непрерывных страниц (
 void  pmm_free_pages(u32 addr, u32 n);
 u32   mem_total_pages(void);
 u32   mem_free_pages(void);
+u32   mem_ram_mb(void);                 // RAM по карте E820 (usable), МБ
+u32   mem_regions(void);                // сколько областей usable
 
 void* kmalloc(u32 size);            // поблочный аллокатор поверх страниц
 void  kfree(void* ptr);
