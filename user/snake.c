@@ -97,6 +97,7 @@ static int step(void) {
     if (grow) {
         len++;
         score += 10;
+        beep(1200, 60);                 // съели
         draw_status();
         if (len < MAXLEN)
             place_food();
@@ -126,6 +127,10 @@ int main(void) {
             if (k == KEY_RIGHT && dx == 0) { dx = 1; dy = 0; }
         }
         if (!step()) {
+            for (int f = 600; f >= 200; f -= 100) {     // нисходящий «проигрыш»
+                beep((u32)f, 90);
+                sleep_ms(100);
+            }
             goto_xy(FX + FW / 2 - 10, FY + FH / 2);
             set_color(WHITE, RED, 1);
             print("  GAME OVER  r/q  ");

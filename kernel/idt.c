@@ -11,6 +11,7 @@
 #include "gdt.h"
 #include "gui.h"
 #include "gfx.h"
+#include "klog.h"
 
 #define IDT_ENTRIES 256
 #define IRQ0_VECTOR 32          // IRQ0 (таймер) после ремапа -> вектор 32
@@ -103,6 +104,11 @@ void idt_init(void) {
     idt_set_gate(IRQ1_VECTOR, (u64)irq1_stub, GATE_KERNEL);
     idt_set_gate(IRQ12_VECTOR, (u64)irq12_stub, GATE_KERNEL);
     idt_set_gate(SYSCALL_VECTOR, (u64)syscall_stub, GATE_USER);
+    // NMI, #DF и #MC — на отдельном стеке (IST1 в TSS): так #DF при испорченном
+    // стеке ядра покажет красный экран, а не превратится в тройную ошибку и сброс
+    idt[2].ist = 1;
+    idt[8].ist = 1;
+    idt[18].ist = 1;
 
     pic_remap();
 
@@ -124,6 +130,14 @@ static const char* const exc_names[32] = {
     "exception 28", "exception 29", "#SX security", "exception 31",
 };
 
+static void print_hex64(u64 v, u8 attr) {
+    vga_print("0x", attr);
+    for (int i = 15; i >= 0; i--) {
+        u32 d = (u32)(v >> (i * 4)) & 0xF;
+        vga_put_char((char)(d < 10 ? '0' + d : 'A' + d - 10), attr);
+    }
+}
+
 // исключение в ядре — фатально: красный экран и остановка
 static void kernel_panic(struct frame* f) {
     if (gui_active()) {                 // в графике текст не виден — вернуть текстовый режим
@@ -138,8 +152,17 @@ static void kernel_panic(struct frame* f) {
     vga_print(", error ", red);
     vga_print_hex((u32)f->err, red);
     vga_print(", rip ", red);
-    vga_print_hex((u32)f->rip, red);
+    print_hex64(f->rip, red);
     vga_print(" - SYSTEM HALTED\n", red);
+    u64 cr2;
+    __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+    vga_print("rsp ", red);
+    print_hex64(f->rsp, red);
+    vga_print(", cr2 ", red);
+    print_hex64(cr2, red);
+    vga_put_char('\n', red);
+    klog("PANIC: exception %u %s, error %x, rip %p, rsp %p, cr2 %p - system halted",
+         (unsigned)f->vector, exc_names[f->vector & 31], (unsigned)f->err, f->rip, f->rsp, cr2);
     __asm__ volatile("cli");
     for (;;)
         __asm__ volatile("hlt");

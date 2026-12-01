@@ -18,6 +18,8 @@
 #include "pit.h"
 #include "shell.h"
 #include "appwin.h"
+#include "klog.h"
+#include "rtc.h"
 
 #define TOPBAR_H 24
 #define TITLE_H  22
@@ -132,10 +134,6 @@ void gui_app_close(int aw) {
 
 // --- отрисовка ---
 
-static void two_digits(char* p, u32 v) {
-    p[0] = (char)('0' + v / 10 % 10);
-    p[1] = (char)('0' + v % 10);
-}
 
 static void draw_desktop(void) {
     for (int y = TOPBAR_H; y < GFX_H; y++)
@@ -146,14 +144,11 @@ static void draw_desktop(void) {
     gfx_fill(0, TOPBAR_H - 1, GFX_W, 1, RGB(70, 80, 100));
     gfx_text(10, 4, "BpOS", RGB(120, 220, 120), GFX_TRANSPARENT);
     gfx_text(11, 4, "BpOS", RGB(120, 220, 120), GFX_TRANSPARENT);    // «жирный»
-    gfx_text(54, 4, "v2.3 graphical shell", RGB(170, 175, 190), GFX_TRANSPARENT);
+    gfx_text(54, 4, "v2.4 graphical shell", RGB(170, 175, 190), GFX_TRANSPARENT);
 
-    u32 s = pit_ticks() / PIT_FREQ;
-    char clock[] = "up 00:00:00";
-    two_digits(clock + 3, s / 3600);
-    two_digits(clock + 6, s / 60 % 60);
-    two_digits(clock + 9, s % 60);
-    gfx_text(GFX_W - 8 * 11 - 10, 4, clock, RGB(230, 230, 230), GFX_TRANSPARENT);
+    char clock[20];                     // реальное время (RTC): "YYYY-MM-DD HH:MM:SS"
+    format_time(time_now(), clock);
+    gfx_text(GFX_W - 8 * 19 - 10, 4, clock, RGB(230, 230, 230), GFX_TRANSPARENT);
 
     // иконки
     for (int i = 0; i < 2; i++) {
@@ -289,6 +284,7 @@ int gui_start(void) {
         return -1;
     vga_set_gui(1);
     active = 1;
+    klog("gui: entered graphical shell 800x600");
     exit_requested = 0;
     drag_win = -1;
     wins[WIN_TERM].visible = 1;
@@ -298,6 +294,7 @@ int gui_start(void) {
 }
 
 static void gui_stop(void) {
+    klog("gui: leaving graphical shell");
     appwin_kill_all();                  // окна программ без GUI не живут
     capture = -1;
     active = 0;

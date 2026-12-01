@@ -32,6 +32,9 @@ typedef unsigned char      u8;
 #define SYS_RENAME  22
 #define SYS_STAT    23
 #define SYS_ISATTY  24
+#define SYS_TIME    25
+#define SYS_BEEP    26
+#define SYS_KLOG    27
 
 #define STDIN  0
 #define STDOUT 1
@@ -55,17 +58,28 @@ typedef struct {
     char name[32];
     u32  size;
     u32  is_dir;
+    u32  mtime;                         // время изменения, секунды Unix
 } dirent;
 
 typedef struct {
     u32 size;
     u32 is_dir;
+    u32 mtime;
 } stat_t;
 
 // перебор каталога: it = 0; while ((it = readdir(path, it, &de)) > 0) {...}
 int   readdir(const char* path, int it, dirent* de);   // >0 — следующий it, 0 — конец, <0 — ошибка
 int   stat(const char* path, stat_t* st);            // 0 или <0 (нет такого)
-int   isatty(int fd);                                // 1 — консоль (клавиатура/экран), 0 — файл или канал
+int   isatty(int fd);
+u32   time(void);                       // секунды Unix (часы RTC, UTC)
+void  beep(u32 freq, u32 ms);           // звук PC speaker, не ждёт окончания (0 — тишина)
+void  klog(const char* msg);            // строка в журнал ядра (dmesg, COM1)
+
+typedef struct {
+    u32 year, month, day, hour, min, sec, wday;     // wday: 0 — воскресенье
+} tm_t;
+void  gmtime_lite(u32 t, tm_t* tm);
+void  format_date(u32 t, char out[20]); // "YYYY-MM-DD HH:MM:SS"                                // 1 — консоль (клавиатура/экран), 0 — файл или канал
 int   pipe(int fds[2]);
 int   dup2(int oldfd, int newfd);
 int   chdir(const char* path);

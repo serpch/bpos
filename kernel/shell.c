@@ -23,6 +23,9 @@
 #include "shell.h"
 #include "keys.h"
 #include "file.h"
+#include "rtc.h"
+#include "speaker.h"
+#include "klog.h"
 
 #define LINE_MAX   160
 #define HIST_MAX   16
@@ -342,10 +345,11 @@ static void cmd_help(void) {
     u8 a = ATTR_TEXT, h = ATTR_HI;
     vga_print("built-in: ", a);
     vga_print("cd pwd ls cat echo touch write rm mkdir rmdir df mem memtest\n", h);
-    vga_print("          ps kill run uptime sleep clear gui exit version reboot halt\n", h);
+    vga_print("          ps kill run uptime sleep date beep dmesg clear gui exit\n", h);
+    vga_print("          version reboot halt crashtest(df|pf - halts!)\n", h);
     vga_print("programs: ", a);
     vga_print("any name from /BIN (ls -l, cat, wc, grep, head, tail, sort, more,\n", h);
-    vga_print("          cp, mv, rm, mkdir, echo, edit, snake, clock, paint, life, calc)\n", h);
+    vga_print("          cp, mv, rm, mkdir, echo, play, edit, snake, clock, paint, life, calc)\n", h);
     vga_print("syntax:   ", a);
     vga_print("cmd args | cmd > FILE  >> FILE  < FILE  &   \"quoted words\"\n", h);
     vga_print("keys:     ", a);
@@ -468,16 +472,47 @@ static int run_builtin(int argc, char** argv) {
         print_2d(s % 60);
         vga_print(" (", a);
         vga_print_dec(t, a);
-        vga_print(" ticks @ 100 Hz)\n", a);
+        vga_print(" ticks @ 100 Hz), booted ", a);
+        char boot[20];
+        format_time(time_boot(), boot);
+        vga_print(boot, a);
+        vga_print(" UTC\n", a);
     } else if (str_eq(c, "sleep")) {
         u32 n;
         if (argc < 2 || parse_uint(argv[1], 3600, &n) != 0)
             vga_print("usage: sleep <seconds 0..3600>\n", a);
         else
             pit_sleep_ms(n * 1000);
+    } else if (str_eq(c, "date")) {
+        char t[20];
+        format_time(time_now(), t);
+        vga_print(t, a);
+        vga_print(" UTC\n", a);
+    } else if (str_eq(c, "beep")) {
+        u32 freq = 880, ms = 150;
+        if (argc > 1 && parse_uint(argv[1], 20000, &freq) != 0)
+            freq = 880;
+        if (argc > 2 && parse_uint(argv[2], 5000, &ms) != 0)
+            ms = 150;
+        speaker_tone(freq, ms);
+    } else if (str_eq(c, "dmesg")) {
+        klog_dump();
+    } else if (str_eq(c, "crashtest")) {
+        // намеренный сбой ядра — проверить красный экран и журнал
+        if (argc > 1 && str_eq(argv[1], "df")) {
+            klog("crashtest: double fault (rsp -> unmapped)");
+            // стек на неотображённый адрес: #PF не сможет положить кадр -> #DF -> IST1
+            __asm__ volatile("mov $0x7FFF00000000, %%rsp\n push %%rax" ::: "memory");
+        } else if (argc > 1 && str_eq(argv[1], "pf")) {
+            klog("crashtest: kernel page fault");
+            *(volatile u64*)0x7FFF00000000ull = 1;
+        } else {
+            vga_print("usage: crashtest df|pf   (DANGER: halts the system)\n", a);
+        }
     } else if (str_eq(c, "version")) {
-        vga_print("BpOS v2.3 - shell and file system\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
-        vga_print("kernel: x86_64, ring 0/3, scheduler, int 0x80, ELF, pipes, BFS2, BGA\n", a);
+        vga_print("BpOS v2.4 - time, sound, kernel log\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
+        vga_print("kernel: x86_64, ring 0/3, scheduler, int 0x80, ELF, pipes, BFS3, BGA,\n", a);
+        vga_print("        RTC, PC speaker, COM1 log, IST for #DF\n", a);
     } else if (str_eq(c, "reboot")) {
         vga_print("rebooting...\n", ATTR_ERR);
         outb(0x64, 0xFE);                       // импульс на контроллере клавиатуры
@@ -503,7 +538,7 @@ static int prefer_program(const char* c) {
 static const char* const builtin_names[] = {
     "cd", "pwd", "ls", "cat", "echo", "touch", "write", "rm", "mkdir", "rmdir", "df",
     "mem", "memtest", "ps", "kill", "run", "uptime", "sleep", "clear", "gui", "exit",
-    "version", "reboot", "halt", "help", 0,
+    "version", "reboot", "halt", "help", "date", "beep", "dmesg", "crashtest", 0,
 };
 
 // --- запуск конвейера ---

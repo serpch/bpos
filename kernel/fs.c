@@ -1,10 +1,10 @@
 // ============================================
-// BpOS — файловая система BFS2 (BpFS с каталогами), read-write
+// BpOS — файловая система BFS3 (BpFS: каталоги + время изменения), read-write
 // Раскладка в образе (bpos.img):
-//   LBA 256: суперблок [magic "BFS2", num_slots u32, total_sectors u32]
+//   LBA 256: суперблок [magic "BFS3", num_slots u32, total_sectors u32]
 //   LBA 257..280: таблица записей, 256 записей по 48 байт
 //   LBA 281+: данные файлов, по секторам выровнены
-// Запись — файл или каталог: имя (до 31 символа), lba/size данных,
+// Запись — файл или каталог: имя (до 27 символов), mtime (Unix), lba/size данных,
 // parent (индекс записи каталога, FS_ROOT_ID — корень), flags (бит 0 —
 // каталог). Каталоги данных не имеют: дерево задают поля parent.
 // Имена сравниваются без учёта регистра (как в FAT).
@@ -20,17 +20,21 @@
 #include "vga.h"
 #include "util.h"
 #include "fs.h"
+#include "rtc.h"
 
 #define FS_SUPER_LBA   256
 #define FS_DIR_LBA     (FS_SUPER_LBA + 1)
 #define FS_DIR_SECTORS 24
 #define FS_DATA_LBA    (FS_DIR_LBA + FS_DIR_SECTORS)
-#define FS_MAGIC       0x32534642       // "BFS2"
+#define FS_MAGIC       0x33534642       // "BFS3"
 #define FS_ROOT_ID     0xFFFFFFFFu
 #define FLAG_DIR       1u
 
+#define NAME_LEN       27               // символов в имени (+ завершающий 0)
+
 struct fs_entry {
-    char name[32];
+    char name[NAME_LEN + 1];
+    u32  mtime;                         // время изменения, секунды Unix
     u32  lba;
     u32  size;
     u32  parent;
@@ -149,7 +153,7 @@ static int walk(const char* path, int cwd, char* last_name) {
             rest++;
         int last = (*rest == 0);
         if (last && last_name) {        // родитель найден — отдаём имя
-            if (len > 31 || (len == 1 && s[0] == '.') || (len == 2 && s[0] == '.' && s[1] == '.'))
+            if (len > NAME_LEN || (len == 1 && s[0] == '.') || (len == 2 && s[0] == '.' && s[1] == '.'))
                 return FS_E_NAME;
             for (int i = 0; i < len; i++)
                 last_name[i] = s[i];
@@ -213,10 +217,11 @@ int fs_dir_next(int d, int* iter, struct fs_dirent* out) {
         if (!dir[i].name[0] || dir[i].parent != p)
             continue;
         int k = 0;
-        for (; dir[i].name[k] && k < 31; k++)
+        for (; dir[i].name[k] && k < NAME_LEN; k++)
             out->name[k] = dir[i].name[k];
         out->name[k] = 0;
         out->size = dir[i].size;
+        out->mtime = dir[i].mtime;
         out->is_dir = (dir[i].flags & FLAG_DIR) ? 1 : 0;
         *iter = i + 1;
         return 1;
@@ -226,11 +231,17 @@ int fs_dir_next(int d, int* iter, struct fs_dirent* out) {
 }
 
 int fs_stat(const char* path, int cwd, u32* size, int* isdir) {
+    return fs_stat_time(path, cwd, size, isdir, (u32*)0);
+}
+
+int fs_stat_time(const char* path, int cwd, u32* size, int* isdir, u32* mtime) {
     int id = fs_resolve(path, cwd);
     if (id < 0 && id != FS_ROOT)
         return id;
     *isdir = is_dir(id);
     *size = id == FS_ROOT ? 0 : dir[id].size;
+    if (mtime)
+        *mtime = id == FS_ROOT ? time_boot() : dir[id].mtime;
     return 0;
 }
 
@@ -249,10 +260,11 @@ static int new_entry(int parent, const char* name, u32 flags) {
         slot = fs_num++;
     }
     struct fs_entry* e = &dir[slot];
-    for (int i = 0; i < 32; i++)
+    for (int i = 0; i <= NAME_LEN; i++)
         e->name[i] = 0;
-    for (int i = 0; name[i] && i < 31; i++)
+    for (int i = 0; name[i] && i < NAME_LEN; i++)
         e->name[i] = name[i];
+    e->mtime = time_now();
     e->lba = 0;
     e->size = 0;
     e->parent = parent_id(parent);
@@ -361,6 +373,7 @@ int fs_store(const char* path, int cwd, const void* data, u32 len) {
     }
     e->lba = lba;
     e->size = len;
+    e->mtime = time_now();
     return fs_persist() == 0 ? 0 : FS_E_IO;
 }
 
@@ -412,9 +425,9 @@ int fs_rename(const char* oldp, const char* newp, int cwd) {
         dir[existing].name[0] = 0;      // заменить файл
         dir[existing].size = 0;
     }
-    for (int i = 0; i < 32; i++)
+    for (int i = 0; i <= NAME_LEN; i++)
         dir[id].name[i] = 0;
-    for (int i = 0; name[i] && i < 31; i++)
+    for (int i = 0; name[i] && i < NAME_LEN; i++)
         dir[id].name[i] = name[i];
     dir[id].parent = parent_id(parent);
     return fs_persist() == 0 ? 0 : FS_E_IO;
@@ -565,7 +578,7 @@ void fs_df(void) {
         else
             hi = mid - 1;
     }
-    vga_print("BFS2: ", attr);
+    vga_print("BFS3: ", attr);
     vga_print_dec((u32)files, num);
     vga_print(" files, ", attr);
     vga_print_dec((u32)dirs, num);

@@ -22,6 +22,9 @@ struct tss {
 } __attribute__((packed));
 
 static struct tss tss;
+// отдельный стек для двойной ошибки, NMI и machine check (IST1):
+// CPU переключается на него сам, даже если текущий стек испорчен
+static u8 ist_stack[8192] __attribute__((aligned(16)));
 static u64 gdt[7] __attribute__((aligned(16)));
 
 struct gdt_ptr {
@@ -37,6 +40,7 @@ void gdt_init(void) {
     gdt[4] = 0x00AFFA000000FFFFull;     // код пользователя: P, DPL3, L=1
 
     tss.iomap_base = sizeof(tss);       // без карты портов: in/out из ring 3 запрещены
+    tss.ist[0] = (u64)(uptr)(ist_stack + sizeof(ist_stack));
     u64 base = (u64)&tss;
     u64 limit = sizeof(tss) - 1;
     gdt[5] = (limit & 0xFFFF)

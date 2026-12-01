@@ -1,4 +1,4 @@
-// ls [-l] [ПУТЬ...] — содержимое каталогов (каталоги — с '/'), -l — с размерами
+// ls [-l] [ПУТЬ...] — содержимое каталогов (каталоги — с '/'), -l — размер и время изменения
 #include "libbp.h"
 
 static int list(const char* path, int longf, int many) {
@@ -9,8 +9,11 @@ static int list(const char* path, int longf, int many) {
         return 1;
     }
     if (!st.is_dir) {
+        char when[20];
+        format_date(st.mtime, when);
+        when[16] = 0;                   // без секунд
         if (longf)
-            printf("%8u  %s\n", st.size, path);
+            printf("%8u  %s  %s\n", st.size, when, path);
         else
             printf("%s\n", path);
         return 0;
@@ -22,10 +25,13 @@ static int list(const char* path, int longf, int many) {
     while ((it = readdir(path, it, &de)) > 0) {
         n++;
         if (longf) {
+            char when[20];
+            format_date(de.mtime, when);
+            when[16] = 0;
             if (de.is_dir)
-                printf("   <dir>  %s/\n", de.name);
+                printf("   <dir>  %s  %s/\n", when, de.name);
             else
-                printf("%8u  %s\n", de.size, de.name);
+                printf("%8u  %s  %s\n", de.size, when, de.name);
         } else {
             char name[40];
             strcpy(name, de.name);

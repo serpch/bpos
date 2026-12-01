@@ -10,6 +10,7 @@
 //  18 chdir(path)            19 getcwd(buf, len)       20 mkdir(path)
 //  21 rmdir(path)            22 rename(old, new)       23 stat(path, st*)
 //  24 isatty(fd) -> 1, если fd — консоль
+//  25 time() -> секунды Unix (RTC)  26 beep(freq, ms)   27 klog(buf, len)
 // Пути — относительно текущего каталога процесса (task_cwd).
 // read/write на канале при пустом/полном буфере усыпляют процесс.
 // read(0 | READ_NONBLOCK, ...) не ждёт: 0, если клавиш нет.
@@ -27,13 +28,16 @@
 #include "file.h"
 #include "fs.h"
 #include "appwin.h"
+#include "rtc.h"
+#include "speaker.h"
+#include "klog.h"
 
 enum {
     SYS_EXIT = 0, SYS_WRITE, SYS_YIELD, SYS_SLEEP, SYS_GETPID, SYS_UPTIME,
     SYS_READ, SYS_OPEN, SYS_CLOSE, SYS_UNLINK, SYS_READDIR, SYS_SBRK,
     SYS_WIN_CREATE, SYS_WIN_PRESENT, SYS_WIN_EVENT, SYS_WIN_DESTROY,
     SYS_PIPE, SYS_DUP2, SYS_CHDIR, SYS_GETCWD, SYS_MKDIR, SYS_RMDIR, SYS_RENAME, SYS_STAT,
-    SYS_ISATTY,
+    SYS_ISATTY, SYS_TIME, SYS_BEEP, SYS_KLOG,
 };
 
 #define IO_MAX        (64 * 1024)       // за один read/write
@@ -238,6 +242,41 @@ u64 syscall_dispatch(struct frame* f) {
         break;
     }
 
+    case SYS_TIME:
+        r = (long)time_now();
+        break;
+
+    case SYS_BEEP:
+        speaker_tone((u32)f->rdi, (u32)f->rsi);
+        r = 0;
+        break;
+
+    case SYS_KLOG: {
+        // строка программы в журнал ядра с префиксом "pid N name:"
+        u64 len = f->rsi;
+        if (len > 256 || !user_ok(f->rdi, len))
+            break;
+        char line[300];
+        int n = 0;
+        const char* pre = "pid ";
+        while (*pre)
+            line[n++] = *pre++;
+        u32 pid = (u32)task_current_pid();
+        char d[10];
+        int k = 0;
+        do { d[k++] = (char)('0' + pid % 10); pid /= 10; } while (pid);
+        while (k)
+            line[n++] = d[--k];
+        line[n++] = ':';
+        line[n++] = ' ';
+        const char* src = (const char*)(uptr)f->rdi;
+        for (u64 i = 0; i < len && n < (int)sizeof(line) - 1; i++)
+            line[n++] = src[i];
+        klog_raw(line, (u32)n);
+        r = 0;
+        break;
+    }
+
     case SYS_ISATTY: {
         int t = fd_type(slot, (int)f->rdi);
         r = (t == FD_CON_IN || t == FD_CON_OUT) ? 1 : 0;
@@ -245,16 +284,17 @@ u64 syscall_dispatch(struct frame* f) {
     }
 
     case SYS_STAT: {
-        // stat(path, {u32 size; u32 is_dir}) -> 0 или <0
+        // stat(path, {u32 size; u32 is_dir; u32 mtime}) -> 0 или <0
         char path[PATH_MAX];
-        if (copy_user_str(path, f->rdi, PATH_MAX) <= 0 || !user_ok(f->rsi, 8))
+        if (copy_user_str(path, f->rdi, PATH_MAX) <= 0 || !user_ok(f->rsi, 12))
             break;
-        u32 size = 0;
+        u32 size = 0, mtime = 0;
         int isdir = 0;
-        r = fs_stat(path, task_cwd(), &size, &isdir);
+        r = fs_stat_time(path, task_cwd(), &size, &isdir, &mtime);
         if (r == 0) {
             ((u32*)(uptr)f->rsi)[0] = size;
             ((u32*)(uptr)f->rsi)[1] = (u32)isdir;
+            ((u32*)(uptr)f->rsi)[2] = mtime;
         }
         break;
     }

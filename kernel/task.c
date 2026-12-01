@@ -25,6 +25,7 @@
 #include "shell.h"
 #include "file.h"
 #include "appwin.h"
+#include "klog.h"
 
 #define KSTACK_SIZE (16 * 1024)
 
@@ -112,6 +113,7 @@ int task_spawn_user(const char* name, u64 cr3, u64 entry, u64 user_rsp,
     f->rsi = arg1;
     t->rsp = (u64)(uptr)f;
     t->state = T_READY;
+    klog("proc: started pid %d %s", t->pid, t->name);
     return t->pid;
 }
 
@@ -256,6 +258,7 @@ u64 task_fault(struct frame* f, const char* what, u64 addr) {
     }
     vga_print("]\n", ERR);
     shell_output_interrupted();
+    klog("proc: pid %d %s killed: %s at rip %p addr %p", t->pid, t->name, what, f->rip, addr);
     t->exit_code = -1;
     t->reported = 1;
     t->state = T_ZOMBIE;
@@ -305,6 +308,8 @@ void task_reap(void) {
             vga_print("]\n", MSG);
             shell_output_interrupted();
         }
+        if (t->exit_code != -1)         // -1 (исключение) уже записан в task_fault
+            klog("proc: pid %d %s exited, code %d", t->pid, t->name, t->exit_code);
         fd_close_all(i);                // каналы закрываются, изменённые файлы сохраняются
         appwin_destroy_all(i);          // окна процесса исчезают с экрана
         if (fg)

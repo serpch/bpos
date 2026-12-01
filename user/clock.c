@@ -1,8 +1,8 @@
-// CLOCK.ELF — стрелочные часы в окне (время = 12:00:00 + uptime)
+// CLOCK.ELF — стрелочные часы в окне: настоящее время из RTC (UTC) и дата
 #include "gui.h"
 
 #define W 180
-#define H 200
+#define H 214
 #define CX 90
 #define CY 92
 #define R  80
@@ -16,13 +16,10 @@ static void hand(window* win, int pos60, int len, int width, u32 c) {
     }
 }
 
-static void two(char* p, int v) {
-    p[0] = (char)('0' + v / 10);
-    p[1] = (char)('0' + v % 10);
-}
-
-static void draw(window* win, u64 secs) {
-    int s = (int)(secs % 60), m = (int)(secs / 60 % 60), h = (int)(12 + secs / 3600) % 12;
+static void draw(window* win, u32 now) {
+    tm_t tm;
+    gmtime_lite(now, &tm);
+    int s = (int)tm.sec, m = (int)tm.min, h = (int)tm.hour % 12;
     fill_rect(win, 0, 0, W, H, RGB(236, 238, 244));
     fill_circle(win, CX, CY, R, RGB(255, 255, 255));
     circle(win, CX, CY, R, RGB(40, 50, 80));
@@ -37,11 +34,11 @@ static void draw(window* win, u64 secs) {
     hand(win, m, 62, 2, RGB(30, 35, 50));
     hand(win, s, 68, 0, RGB(210, 40, 40));
     fill_circle(win, CX, CY, 4, RGB(210, 40, 40));
-    char t[9] = "00:00:00";
-    two(t, h == 0 ? 12 : h);
-    two(t + 3, m);
-    two(t + 6, s);
-    draw_text(win, CX - 32, H - 20, t, RGB(30, 35, 50), NO_BG);
+    char t[20];
+    format_date(now, t);                // "YYYY-MM-DD HH:MM:SS"
+    t[10] = 0;
+    draw_text(win, CX - 40, H - 34, t, RGB(90, 95, 110), NO_BG);        // дата
+    draw_text(win, CX - 32, H - 18, t + 11, RGB(30, 35, 50), NO_BG);   // время
     win_present(win);
 }
 
@@ -51,16 +48,16 @@ int main(void) {
         print("clock: needs the graphical shell, run 'gui' first\n");
         return 1;
     }
-    u64 last = (u64)-1;
+    u32 last = 0;
     for (;;) {
         win_event ev;
         while (poll_event(&ev))
             if (ev.type == WE_CLOSE || (ev.type == WE_KEY && ev.key == 'q'))
                 return 0;
-        u64 secs = uptime_ticks() / 100;
-        if (secs != last) {
-            draw(win, secs);
-            last = secs;
+        u32 now = time();
+        if (now != last) {
+            draw(win, now);
+            last = now;
         }
         sleep_ms(200);
     }

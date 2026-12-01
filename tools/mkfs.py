@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-# BpOS — сборка файловой системы BFS2 из каталога (с подкаталогами).
+# BpOS — сборка файловой системы BFS3 из каталога (с подкаталогами).
 # Использование: python3 mkfs.py <root_dir> <output.bin> [total_sectors]
 #
 # Раскладка FS (номера LBA — в образе bpos.img):
-#   LBA 256: суперблок [magic "BFS2", num_slots u32, total_sectors u32]
+#   LBA 256: суперблок [magic "BFS3", num_slots u32, total_sectors u32]
 #   LBA 257..280: таблица записей, 256 записей по 48 байт:
-#            name[32], lba, size, parent (индекс записи каталога или
+#            name[28], mtime (Unix), lba, size, parent (индекс записи каталога или
 #            0xFFFFFFFF — корень), flags (бит 0 — каталог)
 #   LBA 281+: данные файлов, выровнены по секторам
 # Ядро (kernel/fs.c) размещает новые данные first-fit в свободных промежутках.
@@ -14,13 +14,14 @@ import os
 import struct
 import sys
 
-MAGIC = 0x32534642                 # "BFS2"
+MAGIC = 0x33534642                 # "BFS3"
 SECTOR = 512
 MAX_ENTRIES = 256
 SUPER_LBA = 256
 DIR_SECTORS = 24
 DATA_LBA_START = SUPER_LBA + 1 + DIR_SECTORS   # 281
-ENTRY_FMT = "<32sIIII"             # name[32], lba, size, parent, flags = 48 байт
+ENTRY_FMT = "<28sIIIII"            # name[28], mtime, lba, size, parent, flags = 48 байт
+NAME_LEN = 27
 ROOT = 0xFFFFFFFF
 TOTAL_SECTORS = 8192               # вся FS: 4 МБ (суперблок + таблица + данные)
 
@@ -37,18 +38,19 @@ def main():
         for name in sorted(os.listdir(path)):
             full = os.path.join(path, name)
             bname = name.encode("ascii")
-            if len(bname) > 31:
-                raise SystemExit(f"name too long: {full}")
+            if len(bname) > NAME_LEN:
+                raise SystemExit(f"name too long (max {NAME_LEN}): {full}")
+            mtime = int(os.path.getmtime(full))
             if len(entries) >= MAX_ENTRIES:
                 raise SystemExit(f"too many entries (> {MAX_ENTRIES})")
             idx = len(entries)
             if os.path.isdir(full):
-                entries.append([bname, 0, 0, parent, 1])
+                entries.append([bname, mtime, 0, 0, parent, 1])
                 add_dir(full, idx)
             else:
                 content = open(full, "rb").read()
                 sectors = (len(content) + SECTOR - 1) // SECTOR
-                entries.append([bname, lba if content else 0, len(content), parent, 0])
+                entries.append([bname, mtime, lba if content else 0, len(content), parent, 0])
                 data += content
                 data += b"\x00" * (sectors * SECTOR - len(content))
                 lba += sectors
@@ -71,7 +73,7 @@ def main():
         f.write(bytes(data))
         f.write(b"\x00" * ((total - used) * SECTOR))   # свободное место
 
-    dirs = sum(1 for e in entries if e[4])
+    dirs = sum(1 for e in entries if e[5])
     print(f"mkfs: {len(entries) - dirs} files, {dirs} dirs, last data LBA {lba - 1}, "
           f"free sectors {total - used} of {total}, out={out_path}")
 

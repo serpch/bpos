@@ -47,6 +47,59 @@ int stat(const char* path, stat_t* st) {
     return (int)syscall3(SYS_STAT, (u64)path, (u64)st, 0);
 }
 
+u32 time(void) {
+    return (u32)syscall3(SYS_TIME, 0, 0, 0);
+}
+
+void beep(u32 freq, u32 ms) {
+    syscall3(SYS_BEEP, freq, ms, 0);
+}
+
+void klog(const char* msg) {
+    syscall3(SYS_KLOG, (u64)msg, strlen(msg), 0);
+}
+
+// дата из секунд Unix (алгоритм «civil from days», только целые)
+void gmtime_lite(u32 t, tm_t* tm) {
+    u32 days = t / 86400, rem = t % 86400;
+    tm->hour = rem / 3600;
+    tm->min = rem / 60 % 60;
+    tm->sec = rem % 60;
+    tm->wday = (days + 4) % 7;          // 1970-01-01 — четверг
+    int z = (int)days + 719468;
+    int era = z / 146097;
+    int doe = z - era * 146097;
+    int yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int mp = (5 * doy + 2) / 153;
+    tm->day = (u32)(doy - (153 * mp + 2) / 5 + 1);
+    tm->month = (u32)(mp < 10 ? mp + 3 : mp - 9);
+    tm->year = (u32)(yoe + era * 400 + (tm->month <= 2));
+}
+
+static void two(char* p, u32 v) {
+    p[0] = (char)('0' + v / 10 % 10);
+    p[1] = (char)('0' + v % 10);
+}
+
+void format_date(u32 t, char out[20]) {
+    tm_t tm;
+    gmtime_lite(t, &tm);
+    two(out, tm.year / 100);
+    two(out + 2, tm.year % 100);
+    out[4] = '-';
+    two(out + 5, tm.month);
+    out[7] = '-';
+    two(out + 8, tm.day);
+    out[10] = ' ';
+    two(out + 11, tm.hour);
+    out[13] = ':';
+    two(out + 14, tm.min);
+    out[16] = ':';
+    two(out + 17, tm.sec);
+    out[19] = 0;
+}
+
 int isatty(int fd) {
     return (int)syscall3(SYS_ISATTY, (u64)fd, 0, 0);
 }

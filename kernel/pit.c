@@ -7,6 +7,7 @@
 #include "io.h"
 #include "pit.h"
 #include "task.h"
+#include "speaker.h"
 
 #define PIT_DATA_CH0 0x40
 #define PIT_COMMAND  0x43
@@ -25,6 +26,7 @@ void pit_init(u32 freq) {
 // вызывается из irq0_stub (interrupts.asm)
 void irq0_handler(void) {
     ticks++;
+    speaker_tick();                     // выключить звук по истечении
     outb(0x20, 0x20);                   // EOI в PIC
 }
 

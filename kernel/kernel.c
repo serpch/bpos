@@ -14,6 +14,8 @@
 #include "gdt.h"
 #include "vmm.h"
 #include "task.h"
+#include "klog.h"
+#include "rtc.h"
 
 void idt_init(void);
 void keyboard_init(void);
@@ -21,6 +23,7 @@ void mouse_init(void);
 
 static void step(const char* what) {
     vga_print(what, vga_attr(VGA_LIGHT_GRAY, VGA_BLACK));
+    klog("boot: %s", what);
 }
 
 static void ok(void) {
@@ -28,10 +31,12 @@ static void ok(void) {
 }
 
 void kmain(void) {
+    serial_init();                      // журнал в COM1 — с первой строки
     vga_clear(vga_attr(VGA_LIGHT_GRAY, VGA_BLACK));
+    klog("BpOS v2.4 starting, serial log %s", serial_present() ? "on COM1" : "off");
 
     vga_print("========================================\n", vga_attr(VGA_DARK_GRAY, VGA_BLACK));
-    vga_print(" BpOS v2.3 - shell and file system\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
+    vga_print(" BpOS v2.4 - time, sound, kernel log\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
     vga_print("========================================\n\n", vga_attr(VGA_DARK_GRAY, VGA_BLACK));
 
     step("GDT with ring 3 segments + TSS... ");
@@ -50,6 +55,17 @@ void kmain(void) {
     pit_init(PIT_FREQ);
     ok();
 
+    step("Real-time clock (CMOS)... ");
+    rtc_init();
+    {
+        char t[20];
+        format_time(time_now(), t);
+        vga_print(t, vga_attr(VGA_YELLOW, VGA_BLACK));
+        vga_print(" UTC ", vga_attr(VGA_LIGHT_GRAY, VGA_BLACK));
+        klog("rtc: %s UTC", t);
+    }
+    ok();
+
     step("PS/2 mouse (IRQ12)... ");
     mouse_init();
     ok();
@@ -63,16 +79,20 @@ void kmain(void) {
     task_init();
     ok();
 
-    step("Mounting BFS2 (LBA 256)... ");
-    if (fs_init() == 0)
+    step("Mounting BFS3 (LBA 256)... ");
+    int fsrc = fs_init();
+    if (fsrc == 0) {
         ok();
-    else
+    } else {
         vga_print("FAIL\n", vga_attr(VGA_LIGHT_RED, VGA_BLACK));
+        klog("fs: mount failed (%d) - rebuild the image with build.sh", fsrc);
+    }
 
     step("Enabling interrupts... ");
     __asm__ volatile("sti");
     vga_print("OK\n\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
 
+    klog("boot complete, shell ready");
     vga_print("BpOS shell. Type 'help' for commands, 'gui' for desktop.\n",
               vga_attr(VGA_LIGHT_GRAY, VGA_BLACK));
     shell_init();

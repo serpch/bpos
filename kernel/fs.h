@@ -3,7 +3,7 @@
 
 #include "types.h"
 
-// BFS2: дерево каталогов поверх плоской таблицы записей.
+// BFS3: дерево каталогов поверх плоской таблицы записей, у записей — время изменения.
 // Каталог задаётся индексом записи; FS_ROOT — корень. Пути — "/A/B",
 // относительные (от cwd), с "." и ".."; регистр имён не важен.
 
@@ -27,6 +27,7 @@ struct fs_dirent {
     char name[32];
     u32  size;
     u32  is_dir;
+    u32  mtime;                         // время изменения, секунды Unix
 };
 
 int  fs_init(void);
@@ -35,6 +36,7 @@ int  fs_is_dir(int id);
 int  fs_path_of(int id, char* buf, int len);        // "/DOCS/A.TXT"
 int  fs_dir_next(int dir, int* iter, struct fs_dirent* out);   // 1 — есть, 0 — конец
 int  fs_stat(const char* path, int cwd, u32* size, int* isdir);
+int  fs_stat_time(const char* path, int cwd, u32* size, int* isdir, u32* mtime);
 int  fs_exists(const char* path, int cwd);         // существует ли файл (не каталог)
 
 void* fs_read(const char* path, int cwd, u32* size);          // kmalloc-буфер или 0
