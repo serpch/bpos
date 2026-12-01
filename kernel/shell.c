@@ -26,6 +26,7 @@
 #include "rtc.h"
 #include "speaker.h"
 #include "klog.h"
+#include "net/net.h"
 
 #define LINE_MAX   160
 #define HIST_MAX   16
@@ -341,15 +342,55 @@ static int parse_uint(const char* s, u32 max, u32* out) {
     return 0;
 }
 
+static void print_ip(const char* label, u32 ip) {
+    char s[16];
+    ip_format(ip, s);
+    vga_print(label, ATTR_TEXT);
+    vga_print(s, ATTR_HI);
+}
+
+static void cmd_ifconfig(void) {
+    u8 a = ATTR_TEXT;
+    if (!netcfg.up) {
+        vga_print("no network card (QEMU: -nic user,model=e1000)\n", a);
+        return;
+    }
+    const char* hx = "0123456789abcdef";
+    vga_print("eth0  e1000  ", ATTR_HI);
+    vga_print(netcfg.configured ? "UP (DHCP)" : "waiting for DHCP", a);
+    vga_print("\n      MAC ", a);
+    for (int i = 0; i < 6; i++) {
+        vga_put_char(hx[netcfg.mac[i] >> 4], ATTR_HI);
+        vga_put_char(hx[netcfg.mac[i] & 15], ATTR_HI);
+        if (i < 5)
+            vga_put_char(':', ATTR_HI);
+    }
+    vga_put_char('\n', a);
+    print_ip("      inet ", netcfg.ip);
+    print_ip("  mask ", netcfg.mask);
+    print_ip("\n      gateway ", netcfg.gw);
+    print_ip("  dns ", netcfg.dns);
+    vga_print("\n      rx ", a);
+    vga_print_dec(netcfg.rx_packets, a);
+    vga_print(" packets (", a);
+    vga_print_dec(netcfg.rx_bytes, a);
+    vga_print(" bytes), tx ", a);
+    vga_print_dec(netcfg.tx_packets, a);
+    vga_print(" packets (", a);
+    vga_print_dec(netcfg.tx_bytes, a);
+    vga_print(" bytes)\n", a);
+}
+
 static void cmd_help(void) {
     u8 a = ATTR_TEXT, h = ATTR_HI;
     vga_print("built-in: ", a);
     vga_print("cd pwd ls cat echo touch write rm mkdir rmdir df mem memtest\n", h);
-    vga_print("          ps kill run uptime sleep date beep dmesg clear gui exit\n", h);
+    vga_print("          ps kill run uptime sleep date beep dmesg ifconfig dhcp clear gui exit\n", h);
     vga_print("          version reboot halt crashtest(df|pf - halts!)\n", h);
     vga_print("programs: ", a);
     vga_print("any name from /BIN (ls -l, cat, wc, grep, head, tail, sort, more,\n", h);
-    vga_print("          cp, mv, rm, mkdir, echo, play, edit, snake, clock, paint, life, calc)\n", h);
+    vga_print("          cp, mv, rm, mkdir, echo, play, ping, nslookup, wget, nc,\n", h);
+    vga_print("          edit, snake, clock, paint, life, calc)\n", h);
     vga_print("syntax:   ", a);
     vga_print("cmd args | cmd > FILE  >> FILE  < FILE  &   \"quoted words\"\n", h);
     vga_print("keys:     ", a);
@@ -495,6 +536,15 @@ static int run_builtin(int argc, char** argv) {
         if (argc > 2 && parse_uint(argv[2], 5000, &ms) != 0)
             ms = 150;
         speaker_tone(freq, ms);
+    } else if (str_eq(c, "ifconfig")) {
+        cmd_ifconfig();
+    } else if (str_eq(c, "dhcp")) {
+        if (!netcfg.up)
+            vga_print("no network card\n", a);
+        else {
+            dhcp_start();
+            vga_print("dhcp: requesting address (see ifconfig / dmesg)\n", a);
+        }
     } else if (str_eq(c, "dmesg")) {
         klog_dump();
     } else if (str_eq(c, "crashtest")) {
@@ -510,9 +560,10 @@ static int run_builtin(int argc, char** argv) {
             vga_print("usage: crashtest df|pf   (DANGER: halts the system)\n", a);
         }
     } else if (str_eq(c, "version")) {
-        vga_print("BpOS v2.4 - time, sound, kernel log\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
+        vga_print("BpOS v3.0 - networking\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
         vga_print("kernel: x86_64, ring 0/3, scheduler, int 0x80, ELF, pipes, BFS3, BGA,\n", a);
-        vga_print("        RTC, PC speaker, COM1 log, IST for #DF\n", a);
+        vga_print("        RTC, PC speaker, COM1 log, IST for #DF,\n", a);
+        vga_print("        e1000, ARP, IPv4, ICMP, UDP, DHCP, DNS, TCP\n", a);
     } else if (str_eq(c, "reboot")) {
         vga_print("rebooting...\n", ATTR_ERR);
         outb(0x64, 0xFE);                       // импульс на контроллере клавиатуры
@@ -538,7 +589,8 @@ static int prefer_program(const char* c) {
 static const char* const builtin_names[] = {
     "cd", "pwd", "ls", "cat", "echo", "touch", "write", "rm", "mkdir", "rmdir", "df",
     "mem", "memtest", "ps", "kill", "run", "uptime", "sleep", "clear", "gui", "exit",
-    "version", "reboot", "halt", "help", "date", "beep", "dmesg", "crashtest", 0,
+    "version", "reboot", "halt", "help", "date", "beep", "dmesg", "crashtest",
+    "ifconfig", "dhcp", 0,
 };
 
 // --- запуск конвейера ---

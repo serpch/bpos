@@ -4,7 +4,8 @@
 многозадачность, процессы в ring 3 со своими адресными пространствами, программы
 на C из файловой системы с каталогами, Unix-подобный шелл с конвейерами и
 перенаправлениями, графическая оболочка, где программы открывают свои окна, часы
-реального времени, звук PC speaker и журнал ядра в COM-порт.
+реального времени, звук PC speaker, журнал ядра в COM-порт и сеть: драйвер e1000,
+IPv4, ICMP, UDP, DHCP, DNS, TCP и `wget`.
 
 ![Графическая оболочка BpOS](docs/screen-gui.png)
 
@@ -31,7 +32,7 @@ os/
 │   │                      # IST1 — отдельный стек для #DF, NMI и #MC)
 │   ├── task.c / task.h    # задачи, round-robin планировщик по IRQ0, sleep/exit/kill/ps
 │   ├── vmm.c / vmm.h      # адресные пространства: свой PML4/PDPT, 1..2 ГБ — ring 3
-│   ├── syscall.c          # системные вызовы int 0x80 (25 штук, таблица ниже)
+│   ├── syscall.c          # системные вызовы int 0x80 (35 штук, таблица ниже)
 │   ├── file.c / file.h    # дескрипторы-объекты: консоль, файл (буфер ядра, на диск при
 │   │                      # закрытии), канал (кольцо 4 КБ, ожидание с перезапуском вызова)
 │   ├── keys.h             # коды клавиш: Ctrl+буква = 1..26, стрелки/Home/End/Del = 0x80+
@@ -40,6 +41,8 @@ os/
 │   ├── rtc.c / rtc.h      # часы CMOS: дата при загрузке -> Unix-время, time_now(), даты
 │   ├── speaker.c / .h     # PC speaker: канал 2 PIT, тон без блокировки (выключает IRQ0)
 │   ├── klog.c / klog.h    # журнал ядра: COM1 38400 8N1 + кольцо 8 КБ (dmesg), метки времени
+│   ├── net/               # сеть: e1000.c (драйвер, кольца DMA), net.c (Ethernet, суммы,
+│   │                      # опрос), arp.c, ip.c, icmp.c, udp.c, dhcp.c, dns.c, tcp.c
 │   ├── keyboard.c         # IRQ1: скан-коды set 1 -> ASCII, Shift, событие EV_KEY
 │   ├── mouse.c            # IRQ12: мышь PS/2 (AUX 8042), пакеты 3 байта -> EV_MOUSE
 │   ├── pci.c / pci.h      # чтение конфигурации PCI (0xCF8/0xCFC), поиск BAR0
@@ -68,7 +71,8 @@ os/
 │                          # edit (редактор), snake (игра), malloct (тест кучи);
 │                          # gui.c/gui.h — libgui (окна, рисование, текст), оконные
 │                          # clock, paint, life, calc; утилиты ls, echo, cp, mv, rm, mkdir,
-│                          # grep, head, tail, sort, more -> /BIN/*.ELF
+│                          # grep, head, tail, sort, more, play; сеть: ping, nslookup,
+│                          # wget, nc -> /BIN/*.ELF
 ├── fsroot/                # содержимое FS: README.TXT, HELLO.TXT, DOCS/ (GUIDE, POEM);
 │                          # build.sh добавляет /BIN с программами
 ├── tools/                 # mkfs.py, elfinfo.py, ppm2png.py; nasm/ и zig/ — локально, в .gitignore
@@ -122,7 +126,8 @@ QEMU:
 ```bash
 "/c/Program Files/qemu/qemu-system-x86_64.exe" -drive format=raw,file=build/bpos.img \
     -audiodev sdl,id=snd -machine pcspk-audiodev=snd \
-    -serial file:build/serial.log -rtc base=localtime
+    -serial file:build/serial.log -rtc base=localtime \
+    -nic user,model=e1000
 ```
 
 `-serial stdio` выводит журнал прямо в консоль; без `-rtc base=localtime` QEMU отдаёт UTC.
@@ -130,6 +135,7 @@ QEMU:
 и микрофон), поэтому здесь `sdl`.
 
 Видеокарта по умолчанию в QEMU — `-vga std`, в ней есть Bochs BGA, нужный для `gui`.
+Сетевая карта по умолчанию у машины `pc` — тоже e1000; `-nic user,model=e1000` задаёт её явно.
 
 ## Графическая оболочка
 
@@ -208,6 +214,49 @@ QEMU:
 - **Двойная ошибка.** `#DF`, NMI и `#MC` обрабатываются на отдельном стеке (IST1 в TSS):
   даже если стек ядра испорчен, будет красный экран с `rip`/`rsp`/`cr2` и запись в COM1.
   `crashtest df|pf` проверяет это намеренно (система останавливается).
+
+## Сеть
+
+```
+/> ifconfig
+eth0  e1000  UP (DHCP)
+      MAC 52:54:00:12:34:56
+      inet 10.0.2.15  mask 255.255.255.0
+      gateway 10.0.2.2  dns 10.0.2.3
+/> ping -c 3 10.0.2.2
+reply from 10.0.2.2: seq=1 time=1.150 ms
+/> nslookup example.com
+example.com has address 104.20.23.154
+/> wget http://10.0.2.2:8000/small.txt          # 10.0.2.2 — это хост
+/> wget -q http://10.0.2.2:8000/big.bin > BIG    # тело в stdout, заголовки в stderr
+/> nc 10.0.2.2 8000                              # TCP вручную: строки -> сокет
+```
+
+```
+программы:  ping   nslookup   wget   nc         (сокеты: вызовы 28..34)
+            ----------------------------------
+ядро:       TCP (клиент)    UDP <- DHCP, DNS     ICMP (echo)
+            ----------------------------------
+            IPv4 (маршрут: подсеть / шлюз) + ARP (кэш, очередь ждущих пакетов)
+            ----------------------------------
+            Ethernet  <-  e1000: кольца дескрипторов, DMA в буферы ядра
+```
+
+- **e1000** (Intel 82540EM, PCI 8086:100E): регистры в MMIO по BAR0, приём и передача — кольца
+  дескрипторов в физически непрерывной памяти. Прерывания не используются: `net_poll` в
+  главном цикле задачи 0 (не реже 100 раз в секунду) забирает кадры и крутит таймеры.
+- **IPv4** без фрагментации, маршрут: своя подсеть — напрямую, остальное — через шлюз. Пакет,
+  которому ещё нужен MAC, ждёт ответа ARP в очереди.
+- **DHCP** при загрузке (и командой `dhcp`): адрес, маска, шлюз, DNS. **DNS** — A-запросы, кэш.
+- **TCP — клиент:** установление, окно получателя, сегменты по MSS 1460, повтор первого
+  неподтверждённого сегмента по таймеру (1 с с удвоением), приём по порядку, закрытие с обеих
+  сторон, RST. Кольца приёма и отправки по 16 КБ на соединение. Сервера (`listen`) пока нет.
+- **Сокеты** — дескрипторы: `read`/`write`/`close` работают как с файлом, поэтому сеть
+  сочетается с конвейерами и перенаправлениями. Ожидание — тот же перезапуск вызова, что у
+  клавиатуры и каналов.
+- В QEMU user-net гость — 10.0.2.15, хост — 10.0.2.2, DNS — 10.0.2.3. Ping наружу через
+  user-net в Windows обычно не проходит (ICMP требует прав), HTTP и DNS — проходят.
+  Закрытый порт хоста QEMU не отвергает (RST), а молчит: `wget` сдаётся через ~15 с.
 
 ## Окна для программ
 
@@ -324,6 +373,13 @@ PID  STATE   CPU(s)  NAME
 | 25 | `time()` | секунды Unix (RTC, UTC) |
 | 26 | `beep(freq, ms)` | звук PC speaker (не ждёт; 0 — тишина) |
 | 27 | `klog(buf, len)` | строка в журнал ядра (`dmesg`, COM1) |
+| 28 | `socket(type)` | 1 — TCP, 2 — UDP → fd |
+| 29 | `connect(fd, ip, port)` | TCP: ждать соединения; UDP: адресат по умолчанию |
+| 30 | `sendto(fd, buf, len, ip, port)` | датаграмма UDP (4-й и 5-й аргументы — r10, r8) |
+| 31 | `recvfrom(fd, buf, len, src*)` | ждать датаграмму, src = {ip, port} |
+| 32 | `resolve(name, ip*)` | DNS в ядре (или строка `a.b.c.d`) |
+| 33 | `ping(ip, seq, rtt_us*)` | ICMP echo, ответ или таймаут 1 с |
+| 34 | `netinfo(info*)` | адрес, маска, шлюз, DNS, MAC, счётчики |
 
 Своя программа: положите `user/имя.c` с `int main(int argc, char** argv)` и используйте
 `user/libbp.h` — `printf`, `readline`, `getkey`/`poll_key`, `open`/`read`/`write`/`close`,
@@ -358,6 +414,8 @@ PID  STATE   CPU(s)  NAME
       программы по имени из /BIN, история, Tab, 11 новых утилит, ядро до 127 КБ
 - [x] Железо и время v2.4: RTC и `date`, время файлов (BFS3), PC speaker и `play`,
       журнал ядра в COM1 и `dmesg`, #DF на отдельном стеке (IST)
+- [x] Сеть v3.0: e1000, ARP, IPv4, ICMP, UDP, DHCP, DNS, TCP-клиент, сокеты;
+      ifconfig, ping, nslookup, wget, nc
 
 ## Режимы CPU при загрузке
 

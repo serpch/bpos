@@ -10,7 +10,7 @@
 // (перенаправления и конвейеры).
 #define MAX_FD 8
 
-enum { FD_NONE = 0, FD_CON_IN, FD_CON_OUT, FD_FILE, FD_PIPE_R, FD_PIPE_W };
+enum { FD_NONE = 0, FD_CON_IN, FD_CON_OUT, FD_FILE, FD_PIPE_R, FD_PIPE_W, FD_TCP, FD_UDP };
 
 #define O_RDONLY 0x000
 #define O_WRONLY 0x001
@@ -40,6 +40,8 @@ long fd_write(int slot, int fd, const u8* src, u64 len);
 int  fd_close(int slot, int fd);            // 0 или FS_E_*
 int  fd_dup2(int slot, int oldfd, int newfd);
 int  fd_pipe(int slot, int fds[2]);
+int  fd_socket(int slot, int type);    // 1 — TCP, 2 — UDP; fd или <0
+void* fd_object(int slot, int fd, int type);  // объект дескриптора нужного типа или 0
 void fd_close_all(int slot);                // при завершении процесса (изменённые файлы сохраняются)
 
 #endif

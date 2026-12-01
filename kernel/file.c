@@ -16,6 +16,7 @@
 #include "fs.h"
 #include "mem.h"
 #include "task.h"
+#include "net/net.h"
 
 #define PIPE_SIZE 4096
 
@@ -159,6 +160,14 @@ static void ref_add(int type, void* obj) {
 static int ref_drop(int type, void* obj) {
     if (type == FD_FILE)
         return file_release((struct ofile*)obj);
+    if (type == FD_TCP) {               // сокеты не разделяются (dup2 для них запрещён)
+        tcp_close(obj);
+        return 0;
+    }
+    if (type == FD_UDP) {
+        udp_close(obj);
+        return 0;
+    }
     if (type == FD_PIPE_R || type == FD_PIPE_W)
         pipe_release((struct pipe*)obj, type == FD_PIPE_W);
     return 0;
@@ -220,6 +229,10 @@ long fd_read(int slot, int fd, u8* dst, u64 len) {
         f->pos += (u32)len;
         return (long)len;
     }
+    if (t == FD_TCP)
+        return tcp_recv(fds[slot][fd].obj, dst, (u32)len);         // NET_WOULD_BLOCK == FD_WOULD_BLOCK
+    if (t == FD_UDP)
+        return udp_recv(fds[slot][fd].obj, dst, (u32)len, 0, 0);
     if (t == FD_PIPE_R) {
         struct pipe* p = (struct pipe*)fds[slot][fd].obj;
         if (p->head == p->tail)
@@ -248,6 +261,10 @@ long fd_write(int slot, int fd, const u8* src, u64 len) {
         f->dirty = 1;
         return (long)len;
     }
+    if (t == FD_TCP)
+        return tcp_send(fds[slot][fd].obj, src, (u32)len);
+    if (t == FD_UDP)
+        return udp_send_connected(fds[slot][fd].obj, src, (u32)len);
     if (t == FD_PIPE_W) {
         struct pipe* p = (struct pipe*)fds[slot][fd].obj;
         if (p->refs_r <= 0)
@@ -276,7 +293,7 @@ int fd_dup2(int slot, int oldfd, int newfd) {
     if (oldfd < 0 || oldfd >= MAX_FD || newfd < 0 || newfd >= MAX_FD)
         return -1;
     struct fd_ref r = fds[slot][oldfd];
-    if (r.type == FD_NONE)
+    if (r.type == FD_NONE || r.type == FD_TCP || r.type == FD_UDP)
         return -1;
     if (oldfd == newfd)
         return newfd;
@@ -304,6 +321,24 @@ int fd_pipe(int slot, int out[2]) {
     out[0] = r;
     out[1] = w;
     return 0;
+}
+
+int fd_socket(int slot, int type) {
+    int fd = free_fd(slot);
+    if (fd < 0)
+        return -1;
+    void* s = type == 1 ? tcp_create() : type == 2 ? udp_open(0) : 0;
+    if (!s)
+        return type == 1 || type == 2 ? NET_E_NOMEM : NET_E_INVAL;
+    fds[slot][fd].type = type == 1 ? FD_TCP : FD_UDP;
+    fds[slot][fd].obj = s;
+    return fd;
+}
+
+void* fd_object(int slot, int fd, int type) {
+    if (fd < 0 || fd >= MAX_FD || fds[slot][fd].type != type)
+        return 0;
+    return fds[slot][fd].obj;
 }
 
 void fd_close_all(int slot) {

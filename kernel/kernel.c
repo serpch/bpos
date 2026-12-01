@@ -16,6 +16,7 @@
 #include "task.h"
 #include "klog.h"
 #include "rtc.h"
+#include "net/net.h"
 
 void idt_init(void);
 void keyboard_init(void);
@@ -33,10 +34,10 @@ static void ok(void) {
 void kmain(void) {
     serial_init();                      // журнал в COM1 — с первой строки
     vga_clear(vga_attr(VGA_LIGHT_GRAY, VGA_BLACK));
-    klog("BpOS v2.4 starting, serial log %s", serial_present() ? "on COM1" : "off");
+    klog("BpOS v3.0 starting, serial log %s", serial_present() ? "on COM1" : "off");
 
     vga_print("========================================\n", vga_attr(VGA_DARK_GRAY, VGA_BLACK));
-    vga_print(" BpOS v2.4 - time, sound, kernel log\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
+    vga_print(" BpOS v3.0 - networking\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
     vga_print("========================================\n\n", vga_attr(VGA_DARK_GRAY, VGA_BLACK));
 
     step("GDT with ring 3 segments + TSS... ");
@@ -88,6 +89,13 @@ void kmain(void) {
         klog("fs: mount failed (%d) - rebuild the image with build.sh", fsrc);
     }
 
+    step("Network (e1000, DHCP)... ");
+    net_init();
+    if (netcfg.up)
+        ok();
+    else
+        vga_print("no card\n", vga_attr(VGA_YELLOW, VGA_BLACK));
+
     step("Enabling interrupts... ");
     __asm__ volatile("sti");
     vga_print("OK\n\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
@@ -107,6 +115,7 @@ void kmain(void) {
             else if (e.type == EV_KEY)
                 console_key(e.key);
         }
+        net_poll();                     // сеть: принятые кадры, таймеры, разбудить ждущих
         task_reap();                    // освободить завершившиеся процессы
         shell_poll();                   // вернуть приглашение после вывода процессов
         gui_tick();                     // перерисовка рабочего стола при изменениях

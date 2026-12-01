@@ -35,6 +35,13 @@ typedef unsigned char      u8;
 #define SYS_TIME    25
 #define SYS_BEEP    26
 #define SYS_KLOG    27
+#define SYS_SOCKET  28
+#define SYS_CONNECT 29
+#define SYS_SENDTO  30
+#define SYS_RECVFROM 31
+#define SYS_RESOLVE 32
+#define SYS_PING    33
+#define SYS_NETINFO 34
 
 #define STDIN  0
 #define STDOUT 1
@@ -79,7 +86,35 @@ typedef struct {
     u32 year, month, day, hour, min, sec, wday;     // wday: 0 — воскресенье
 } tm_t;
 void  gmtime_lite(u32 t, tm_t* tm);
-void  format_date(u32 t, char out[20]); // "YYYY-MM-DD HH:MM:SS"                                // 1 — консоль (клавиатура/экран), 0 — файл или канал
+void  format_date(u32 t, char out[20]); // "YYYY-MM-DD HH:MM:SS"
+
+// --- сеть ---
+// Адреса IPv4 — u32 в порядке хоста: 10.0.2.2 = 0x0A000202.
+#define SOCK_TCP 1
+#define SOCK_UDP 2
+#define EAGAIN_ (-100)                  // read с READ_NONBLOCK: данных пока нет
+#define NET_E_TIMEOUT (-20)
+#define NET_E_REFUSED (-21)
+#define NET_E_RESET   (-22)
+#define NET_E_UNREACH (-23)
+#define NET_E_DOWN    (-24)
+
+typedef struct {
+    u32 up, configured;
+    u32 ip, mask, gw, dns;
+    u8  mac[8];
+    u32 rx_packets, tx_packets, rx_bytes, tx_bytes;
+} net_info;
+
+int   socket(int type);                 // fd или <0
+int   connect(int fd, u32 ip, u32 port);    // TCP: ждёт соединения; UDP: адресат по умолчанию
+long  sendto(int fd, const void* buf, u64 len, u32 ip, u32 port);
+long  recvfrom(int fd, void* buf, u64 len, u32* ip, u32* port);   // ждёт датаграмму
+int   resolve(const char* name, u32* ip);   // DNS (или "10.0.2.2"); 0 / <0
+int   ping(u32 ip, u32 seq, u32* rtt_us);   // 0 — ответ, <0 — таймаут (1 с)
+int   netinfo(net_info* info);
+int   ip_parse(const char* s, u32* ip);
+void  ip_format(u32 ip, char out[16]);                                // 1 — консоль (клавиатура/экран), 0 — файл или канал
 int   pipe(int fds[2]);
 int   dup2(int oldfd, int newfd);
 int   chdir(const char* path);

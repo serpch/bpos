@@ -11,6 +11,9 @@
 //  21 rmdir(path)            22 rename(old, new)       23 stat(path, st*)
 //  24 isatty(fd) -> 1, если fd — консоль
 //  25 time() -> секунды Unix (RTC)  26 beep(freq, ms)   27 klog(buf, len)
+//  28 socket(type)  29 connect(fd, ip, port)  30 sendto(fd, buf, len, ip, port)
+//  31 recvfrom(fd, buf, len, src*)  32 resolve(name, ip*)  33 ping(ip, seq, rtt*)
+//  34 netinfo(info*); 4-й и 5-й аргументы — в r10 и r8
 // Пути — относительно текущего каталога процесса (task_cwd).
 // read/write на канале при пустом/полном буфере усыпляют процесс.
 // read(0 | READ_NONBLOCK, ...) не ждёт: 0, если клавиш нет.
@@ -31,6 +34,7 @@
 #include "rtc.h"
 #include "speaker.h"
 #include "klog.h"
+#include "net/net.h"
 
 enum {
     SYS_EXIT = 0, SYS_WRITE, SYS_YIELD, SYS_SLEEP, SYS_GETPID, SYS_UPTIME,
@@ -38,6 +42,7 @@ enum {
     SYS_WIN_CREATE, SYS_WIN_PRESENT, SYS_WIN_EVENT, SYS_WIN_DESTROY,
     SYS_PIPE, SYS_DUP2, SYS_CHDIR, SYS_GETCWD, SYS_MKDIR, SYS_RMDIR, SYS_RENAME, SYS_STAT,
     SYS_ISATTY, SYS_TIME, SYS_BEEP, SYS_KLOG,
+    SYS_SOCKET, SYS_CONNECT, SYS_SENDTO, SYS_RECVFROM, SYS_RESOLVE, SYS_PING, SYS_NETINFO,
 };
 
 #define IO_MAX        (64 * 1024)       // за один read/write
@@ -113,7 +118,7 @@ u64 syscall_dispatch(struct frame* f) {
             r = fd_read(slot, fd, (u8*)(uptr)buf, len);
             if (r == FD_WOULD_BLOCK) {
                 if (nonblock) {
-                    r = 0;
+                    r = FD_WOULD_BLOCK;    // «пока нет» (как EAGAIN), не путать с концом потока
                     break;
                 }
                 return task_wait_input(f);  // канал пуст: уснуть и повторить
@@ -273,6 +278,102 @@ u64 syscall_dispatch(struct frame* f) {
         for (u64 i = 0; i < len && n < (int)sizeof(line) - 1; i++)
             line[n++] = src[i];
         klog_raw(line, (u32)n);
+        r = 0;
+        break;
+    }
+
+    // --- сеть: ожидание (NET_WOULD_BLOCK) — уснуть и повторить вызов ---
+    case SYS_SOCKET:
+        r = fd_socket(slot, (int)f->rdi);
+        break;
+
+    case SYS_CONNECT: {
+        // connect(fd, ip, port): TCP — ждать установления, UDP — запомнить адресата
+        void* t = fd_object(slot, (int)f->rdi, FD_TCP);
+        void* u = fd_object(slot, (int)f->rdi, FD_UDP);
+        if (t) {
+            r = tcp_connect(t, (u32)f->rsi, (u16)f->rdx);
+            if (r == NET_WOULD_BLOCK)
+                return task_wait_input(f);
+        } else if (u) {
+            udp_set_peer(u, (u32)f->rsi, (u16)f->rdx);
+            r = 0;
+        }
+        break;
+    }
+
+    case SYS_SENDTO: {
+        // sendto(fd, buf, len, ip [r10], port [r8])
+        void* u = fd_object(slot, (int)f->rdi, FD_UDP);
+        if (!u || f->rdx > 1472 || !user_ok(f->rsi, f->rdx))
+            break;
+        r = udp_sendto(u, (const void*)(uptr)f->rsi, (u32)f->rdx, (u32)f->r10, (u16)f->r8);
+        break;
+    }
+
+    case SYS_RECVFROM: {
+        // recvfrom(fd, buf, len, src* [r10] = {u32 ip; u32 port})
+        void* u = fd_object(slot, (int)f->rdi, FD_UDP);
+        if (!u || f->rdx > IO_MAX || !user_ok(f->rsi, f->rdx) || (f->r10 && !user_ok(f->r10, 8)))
+            break;
+        u32 ip = 0;
+        u16 port = 0;
+        r = udp_recv(u, (void*)(uptr)f->rsi, (u32)f->rdx, &ip, &port);
+        if (r == NET_WOULD_BLOCK)
+            return task_wait_input(f);
+        if (f->r10) {
+            ((u32*)(uptr)f->r10)[0] = ip;
+            ((u32*)(uptr)f->r10)[1] = port;
+        }
+        break;
+    }
+
+    case SYS_RESOLVE: {
+        // resolve(name, ip*) — DNS в ядре
+        char name[64];
+        u32 ip = 0;
+        if (copy_user_str(name, f->rdi, 64) <= 0 || !user_ok(f->rsi, 4))
+            break;
+        r = dns_resolve(slot, name, &ip);
+        if (r == NET_WOULD_BLOCK)
+            return task_wait_input(f);
+        if (r == 0)
+            *(u32*)(uptr)f->rsi = ip;
+        break;
+    }
+
+    case SYS_PING: {
+        // ping(ip, seq, rtt_us*) — echo-запрос, ответ или таймаут 1 с
+        u32 rtt = 0;
+        if (!user_ok(f->rdx, 4))
+            break;
+        r = icmp_ping(slot, (u32)f->rdi, (u16)f->rsi, &rtt);
+        if (r == NET_WOULD_BLOCK)
+            return task_wait_input(f);
+        if (r == 0)
+            *(u32*)(uptr)f->rdx = rtt;
+        break;
+    }
+
+    case SYS_NETINFO: {
+        // netinfo(struct) — см. user/libbp.h, net_info
+        if (!user_ok(f->rdi, 48))
+            break;
+        u32* o = (u32*)(uptr)f->rdi;
+        o[0] = (u32)netcfg.up;
+        o[1] = (u32)netcfg.configured;
+        o[2] = netcfg.ip;
+        o[3] = netcfg.mask;
+        o[4] = netcfg.gw;
+        o[5] = netcfg.dns;
+        u8* m = (u8*)&o[6];
+        for (int i = 0; i < 6; i++)
+            m[i] = netcfg.mac[i];
+        m[6] = m[7] = 0;
+        o[8] = netcfg.rx_packets;
+        o[9] = netcfg.tx_packets;
+        o[10] = netcfg.rx_bytes;
+        o[11] = netcfg.tx_bytes;
         r = 0;
         break;
     }

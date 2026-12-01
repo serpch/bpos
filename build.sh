@@ -31,10 +31,11 @@ mkdir -p build
 # --- ядро: точка входа (asm) + стабы прерываний (asm) + C-код ---
 "$NASM" -f elf64 kernel/kernel_entry.asm -o build/kernel_entry.o
 "$NASM" -f elf64 kernel/interrupts.asm -o build/interrupts.o
-KERNEL_SRC="vga klog rtc speaker idt gdt task vmm syscall file appwin elf pit event pci gfx mouse gui keyboard mem ata fs shell kernel"
+KERNEL_SRC="net/e1000 net/net net/arp net/ip net/icmp net/udp net/dhcp net/dns net/tcp vga klog rtc speaker idt gdt task vmm syscall file appwin elf pit event pci gfx mouse gui keyboard mem ata fs shell kernel"
 KERNEL_OBJ=""
 for name in $KERNEL_SRC; do
-    "$ZIG" cc $ZIGFLAGS -c "kernel/$name.c" -o "build/$name.o"
+    mkdir -p "build/$(dirname "$name")"
+    "$ZIG" cc $ZIGFLAGS -Ikernel -c "kernel/$name.c" -o "build/$name.o"
     KERNEL_OBJ="$KERNEL_OBJ build/$name.o"
 done
 "$ZIG" cc $ZIGFLAGS -nostdlib -T kernel/link.ld \

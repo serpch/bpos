@@ -12,7 +12,7 @@ static void count(int fd, u64* lines, u64* words, u64* bytes) {
             (*bytes)++;
             if (c == '\n')
                 (*lines)++;
-            int space = c == ' ' || c == '\n' || c == '\t' || c == '\r';
+            int space = c == ' ' || (c >= 9 && c <= 13);    // как isspace: \t \n \v \f \r
             if (!space && !in_word)
                 (*words)++;
             in_word = !space;

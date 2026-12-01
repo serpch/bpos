@@ -18,13 +18,37 @@ static u64 syscall3(u64 n, u64 a, u64 b, u64 c) {
     return ret;
 }
 
+static u64 syscall5(u64 n, u64 a, u64 b, u64 c, u64 d, u64 e) {
+    u64 ret;
+    register u64 r10 __asm__("r10") = d;
+    register u64 r8 __asm__("r8") = e;
+    __asm__ volatile("int $0x80"
+                     : "=a"(ret)
+                     : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8)
+                     : "memory");
+    return ret;
+}
+
 void exit(int code) {
     syscall3(SYS_EXIT, (u64)code, 0, 0);
     for (;;) {}
 }
 
+// ядро может принять только часть (канал на 4 КБ, сокет) — дописываем остаток,
+// как блокирующая запись в Unix; ошибка — сразу
 long write(int fd, const void* buf, u64 len) {
-    return (long)syscall3(SYS_WRITE, (u64)fd, (u64)buf, len);
+    const char* p = (const char*)buf;
+    u64 done = 0;
+    while (done < len) {
+        u64 chunk = len - done;
+        if (chunk > 65536)
+            chunk = 65536;              // предел ядра за один вызов
+        long n = (long)syscall3(SYS_WRITE, (u64)fd, (u64)(p + done), chunk);
+        if (n <= 0)
+            return done ? (long)done : n;
+        done += (u64)n;
+    }
+    return (long)done;
 }
 
 long read(int fd, void* buf, u64 len) {
@@ -100,6 +124,73 @@ void format_date(u32 t, char out[20]) {
     out[19] = 0;
 }
 
+int socket(int type) {
+    return (int)syscall3(SYS_SOCKET, (u64)type, 0, 0);
+}
+
+int connect(int fd, u32 ip, u32 port) {
+    return (int)syscall3(SYS_CONNECT, (u64)fd, ip, port);
+}
+
+long sendto(int fd, const void* buf, u64 len, u32 ip, u32 port) {
+    return (long)syscall5(SYS_SENDTO, (u64)fd, (u64)buf, len, ip, port);
+}
+
+long recvfrom(int fd, void* buf, u64 len, u32* ip, u32* port) {
+    u32 src[2] = { 0, 0 };
+    long r = (long)syscall5(SYS_RECVFROM, (u64)fd, (u64)buf, len, (u64)src, 0);
+    if (ip) *ip = src[0];
+    if (port) *port = src[1];
+    return r;
+}
+
+int resolve(const char* name, u32* ip) {
+    return (int)syscall3(SYS_RESOLVE, (u64)name, (u64)ip, 0);
+}
+
+int ping(u32 ip, u32 seq, u32* rtt_us) {
+    return (int)syscall3(SYS_PING, ip, seq, (u64)rtt_us);
+}
+
+int netinfo(net_info* info) {
+    return (int)syscall3(SYS_NETINFO, (u64)info, 0, 0);
+}
+
+int ip_parse(const char* s, u32* ip) {
+    u32 v = 0;
+    for (int part = 0; part < 4; part++) {
+        if (*s < '0' || *s > '9')
+            return -1;
+        u32 b = 0;
+        while (*s >= '0' && *s <= '9') {
+            b = b * 10 + (u32)(*s - '0');
+            if (b > 255)
+                return -1;
+            s++;
+        }
+        v = (v << 8) | b;
+        if (part < 3 && *s++ != '.')
+            return -1;
+    }
+    if (*s)
+        return -1;
+    *ip = v;
+    return 0;
+}
+
+void ip_format(u32 ip, char out[16]) {
+    int n = 0;
+    for (int i = 3; i >= 0; i--) {
+        u32 b = (ip >> (i * 8)) & 0xFF;
+        if (b >= 100) out[n++] = (char)('0' + b / 100);
+        if (b >= 10) out[n++] = (char)('0' + b / 10 % 10);
+        out[n++] = (char)('0' + b % 10);
+        if (i)
+            out[n++] = '.';
+    }
+    out[n] = 0;
+}
+
 int isatty(int fd) {
     return (int)syscall3(SYS_ISATTY, (u64)fd, 0, 0);
 }
@@ -143,6 +234,13 @@ const char* strerror(int err) {
     case -9:  return "is a directory";
     case -10: return "directory not empty";
     case -11: return "already exists";
+    case -20: return "timed out";
+    case -21: return "connection refused";
+    case -22: return "connection reset";
+    case -23: return "host unreachable / not found";
+    case -24: return "network is down";
+    case -25: return "out of memory";
+    case -26: return "invalid argument";
     default:  return "error";
     }
 }
