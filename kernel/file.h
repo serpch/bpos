@@ -22,6 +22,7 @@ enum { FD_NONE = 0, FD_CON_IN, FD_CON_OUT, FD_FILE, FD_PIPE_R, FD_PIPE_W, FD_TCP
 #define O_APPEND 0x400
 
 #define FD_WOULD_BLOCK (-100)           // канал пуст/полон — вызов надо повторить позже
+#define FD_BROKEN_PIPE (-32)            // запись в канал без читателей (-> SIGPIPE)
 
 #define POLLIN  1
 #define POLLOUT 2

@@ -16,6 +16,7 @@
 #include "vga.h"
 #include "shell.h"
 #include "keys.h"
+#include "signal.h"
 
 #define TTY_IN    256
 #define PTY_OUT   4096
@@ -38,6 +39,8 @@ struct tty {
     u32 out_head, out_tail;
     struct fglevel lv[FG_LEVELS];
     int depth;
+    int last_writer;                    // pty: кто писал последним
+    int out_col0;                       // pty: вывод кончился переводом строки
 };
 
 static struct tty con;
@@ -86,23 +89,29 @@ static void out_put(struct tty* t, const char* s) {
 
 // --- ввод ---
 
+static int top_catches(struct tty* t) {
+    if (t->depth == 0)
+        return 0;
+    struct fglevel* l = &t->lv[t->depth - 1];
+    for (int i = 0; i < l->n; i++)
+        if (task_catches_intr(l->pids[i]))
+            return 1;
+    return 0;
+}
+
 void tty_input(struct tty* t, u8 c) {
-    if (c == KEY_CTRL('C') && t->depth > 0) {
+    // Ctrl+C — SIGINT, Ctrl+Z — SIGTSTP группе переднего плана;
+    // шелл на приглашении (setfg с n = 0) получает их байтами
+    if ((c == KEY_CTRL('C') || c == KEY_CTRL('Z')) && t->depth > 0 && !top_catches(t)) {
         struct fglevel* l = &t->lv[t->depth - 1];
-        int catches = 0;
-        for (int i = 0; i < l->n; i++)
-            if (task_catches_intr(l->pids[i]))
-                catches = 1;
-        if (!catches) {                 // убить группу; шеллу — байт 3 (сбросить строку)
-            int pids[FG_PIDS], n = l->n;
-            for (int i = 0; i < n; i++)
-                pids[i] = l->pids[i];
-            out_put(t, "^C\n");
-            t->in_head = t->in_tail = 0;
-            for (int i = 0; i < n; i++)
-                task_kill(pids[i]);     // tty_task_exited снимет уровень
-            return;
-        }
+        int pids[FG_PIDS], n = l->n;
+        for (int i = 0; i < n; i++)
+            pids[i] = l->pids[i];
+        out_put(t, c == KEY_CTRL('C') ? "^C\n" : "^Z\n");
+        t->in_head = t->in_tail = 0;
+        for (int i = 0; i < n; i++)
+            task_signal(pids[i], c == KEY_CTRL('C') ? SIGINT : SIGTSTP);
+        return;
     }
     if (t->in_head - t->in_tail < TTY_IN)
         t->in[t->in_head++ % TTY_IN] = c;
@@ -125,17 +134,24 @@ long tty_read(struct tty* t, int pid, u8* dst, u32 len) {
         return should_wait(t, pid) ? FD_WOULD_BLOCK : 0;   // (или ждать своей очереди)
     if (t->in_tail == t->in_head)
         return (!t->console && t->refs_m <= 0) ? 0 : FD_WOULD_BLOCK;
+    int shell = task_catches_intr(pid);
     u32 n = 0;
     while (n < len && t->in_tail != t->in_head) {
         u8 c = t->in[t->in_tail % TTY_IN];
         if (c == KEY_CTRL('D')) {
-            if (n == 0)
+            if (n == 0) {
                 t->in_tail++;
+                return 0;               // EOF
+            }
             break;
         }
-        dst[n++] = c;
         t->in_tail++;
+        if (c == KEY_REDRAW && !shell)
+            continue;                   // «перерисуй строку» — только шеллу
+        dst[n++] = c;
     }
+    if (n == 0 && len && t->in_tail == t->in_head)
+        return FD_WOULD_BLOCK;          // были только KEY_REDRAW — ждать дальше
     return (long)n;
 }
 
@@ -162,6 +178,8 @@ struct tty* pty_open(void) {
         t->out = out;
         t->out_head = t->out_tail = 0;
         t->depth = 0;
+        t->last_writer = 0;
+        t->out_col0 = 1;
         return t;
     }
     return 0;
@@ -190,13 +208,32 @@ void pty_release(struct tty* t, int master) {
 long pty_slave_write(struct tty* t, const u8* src, u32 len) {
     if (t->refs_m <= 0)
         return (long)len;               // мастер закрыт: вывод некому читать
-    if (t->out_head - t->out_tail >= PTY_OUT)
+    if (t->out_head - t->out_tail >= PTY_OUT - 2)
         return FD_WOULD_BLOCK;
+    int pid = task_current_pid();
+    if (len && pid != t->last_writer && !t->out_col0)
+        t->out[t->out_head++ % PTY_OUT] = '\n';   // чужая недописанная строка — начать свою
+    t->last_writer = pid;
     u32 n = 0;
     while (n < len && t->out_head - t->out_tail < PTY_OUT)
         t->out[t->out_head++ % PTY_OUT] = src[n++];
+    if (n)
+        t->out_col0 = src[n - 1] == '\n';
+    tty_output_done(t, pid, src, n);
     task_wake_input();
     return (long)n;
+}
+
+// вывел процесс не с переднего плана, а наверху — шелл на приглашении:
+// строка шелла испорчена — дать ему KEY_REDRAW, когда вывод дошёл до \n
+void tty_output_done(struct tty* t, int pid, const u8* s, u32 len) {
+    if (!len || s[len - 1] != '\n' || tty_is_fg(t, pid) || !top_catches(t))
+        return;
+    if (t->in_head != t->in_tail && t->in[(t->in_head - 1) % TTY_IN] == KEY_REDRAW)
+        return;                         // уже ждёт
+    if (t->in_head - t->in_tail < TTY_IN)
+        t->in[t->in_head++ % TTY_IN] = KEY_REDRAW;
+    task_wake_input();
 }
 
 long pty_master_read(struct tty* t, u8* dst, u32 len) {
@@ -304,6 +341,11 @@ int tty_task_exited(int pid) {
             after_change(&ptys[i], b);
         }
     return was;
+}
+
+// процесс остановлен (Ctrl+Z, SIGSTOP): с переднего плана снимается, как при выходе
+void tty_task_stopped(int pid) {
+    tty_task_exited(pid);
 }
 
 void tty_detach(int pid) {

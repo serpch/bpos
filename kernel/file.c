@@ -287,7 +287,7 @@ long fd_write(int slot, int fd, const u8* src, u64 len) {
     if (t == FD_PIPE_W) {
         struct pipe* p = (struct pipe*)fds[slot][fd].obj;
         if (p->refs_r <= 0)
-            return -1;                  // читателей нет — канал разорван
+            return FD_BROKEN_PIPE;      // читателей нет — канал разорван (SIGPIPE)
         if (p->head - p->tail >= PIPE_SIZE)
             return FD_WOULD_BLOCK;      // полон: ждать читателя
         u64 n = 0;

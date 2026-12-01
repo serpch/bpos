@@ -18,6 +18,8 @@
 //  37 kill(pid)  38 listen(fd, port)  39 accept(fd, src*) -> fd
 //  40 poll(pollfd*, n, timeout_ms)  41 openpty(fds[2])  42 setfg(fd, pids*, n)
 //  43 sysinfo(what, arg, buf, len)  44 sysctl(op)
+//  45 sigaction(sig, handler, flags, restorer)  46 sigreturn()
+//  kill(pid, sig) и wait(..., WUNTRACED) — сигналы (signal.c)
 // Пути — относительно текущего каталога процесса (task_cwd).
 // read/write на канале при пустом/полном буфере усыпляют процесс.
 // read(fd | READ_NONBLOCK, ...) не ждёт: FD_WOULD_BLOCK (-100), если данных нет.
@@ -42,6 +44,7 @@
 #include "tty.h"
 #include "mem.h"
 #include "io.h"
+#include "signal.h"
 
 enum {
     SYS_EXIT = 0, SYS_WRITE, SYS_YIELD, SYS_SLEEP, SYS_GETPID, SYS_UPTIME,
@@ -52,12 +55,14 @@ enum {
     SYS_SOCKET, SYS_CONNECT, SYS_SENDTO, SYS_RECVFROM, SYS_RESOLVE, SYS_PING, SYS_NETINFO,
     SYS_SPAWN, SYS_WAIT, SYS_KILL, SYS_LISTEN, SYS_ACCEPT,
     SYS_POLL, SYS_OPENPTY, SYS_SETFG, SYS_SYSINFO, SYS_SYSCTL,
+    SYS_SIGACTION, SYS_SIGRETURN,
 };
 
 int proc_spawn(const char* path, int cwd, int argc, char** argv);   // elf.c
 
 #define SPAWN_ARGS 8
 #define WNOHANG    1
+#define WUNTRACED  2
 
 #define IO_MAX        (64 * 1024)       // за один read/write
 #define READ_NONBLOCK 0x100
@@ -89,13 +94,17 @@ static int copy_user_str(char* dst, u64 src, int max) {
 
 static long console_write(const char* s, u64 len) {
     u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
-    // кто-то другой (шелл, другой процесс) писал после нас и оставил
+    // кто-то другой (шелл ядра, другой процесс) писал после нас и оставил
     // недописанную строку — начинаем со своей строки
-    if (vga_version() != last_write_version)
+    static int last_pid = -1;
+    int pid = task_current_pid();
+    if (vga_version() != last_write_version || pid != last_pid)
         console_newline_if_needed();
     for (u64 i = 0; i < len; i++)
         vga_put_char(s[i], attr);
     last_write_version = vga_version();
+    last_pid = pid;
+    tty_output_done(tty_console(), task_current_pid(), (const u8*)s, (u32)len);
     shell_output_interrupted();
     return (long)len;
 }
@@ -103,6 +112,7 @@ static long console_write(const char* s, u64 len) {
 u64 syscall_dispatch(struct frame* f) {
     int slot = task_current_slot();
     long r = -1;
+    *task_restarting() = 0;             // вызов выполняется заново (или впервые)
     switch (f->rax) {
     case SYS_EXIT:
         return task_exit(f, (int)f->rdi);
@@ -119,6 +129,10 @@ u64 syscall_dispatch(struct frame* f) {
         r = fd_write(slot, fd, (const u8*)(uptr)buf, len);
         if (r == FD_WOULD_BLOCK)
             return task_wait_input(f);  // канал полон: уснуть и повторить
+        if (r == FD_BROKEN_PIPE) {      // читателей нет: SIGPIPE себе (по умолчанию — смерть)
+            task_signal(task_current_pid(), SIGPIPE);
+            r = -1;
+        }
         break;
     }
 
@@ -397,7 +411,13 @@ u64 syscall_dispatch(struct frame* f) {
         if (f->rsi && !user_ok(f->rsi, 4))
             break;
         int code = 0;
-        int w = task_wait_child((int)f->rdi, &code);
+        int w = task_wait_child((int)f->rdi, &code, (f->rdx & WUNTRACED) != 0);
+        if (w == 2) {                   // остановлен: 1, *status = сигнал
+            if (f->rsi)
+                *(int*)(uptr)f->rsi = code;
+            r = 1;
+            break;
+        }
         if (w == 1) {
             if (f->rdx & WNOHANG) {
                 r = FD_WOULD_BLOCK;
@@ -411,11 +431,20 @@ u64 syscall_dispatch(struct frame* f) {
         break;
     }
 
-    case SYS_KILL:
-        if ((int)f->rdi == task_current_pid())
-            return task_exit(f, -9);
-        r = task_kill((int)f->rdi);
+    case SYS_KILL: {
+        // kill(pid, sig): 0 — SIGKILL (как до v3.3); себе — доставка при возврате в ring 3
+        int sig = f->rsi ? (int)f->rsi : SIGKILL;
+        r = task_signal((int)f->rdi, sig);
         break;
+    }
+
+    case SYS_SIGACTION:
+        // sigaction(sig, handler, flags, restorer) -> прежний обработчик
+        r = signal_action((int)f->rdi, f->rsi, (u32)f->rdx, f->r10);
+        break;
+
+    case SYS_SIGRETURN:
+        return signal_return(f);        // rax и прочие — из сохранённого кадра
 
     case SYS_LISTEN: {
         void* t = fd_object(slot, (int)f->rdi, FD_TCP);

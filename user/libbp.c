@@ -172,8 +172,40 @@ int wait(int pid, int* status, int flags) {
     return (int)syscall3(SYS_WAIT, (u64)pid, (u64)status, (u64)flags);
 }
 
-int kill(int pid) {
-    return (int)syscall3(SYS_KILL, (u64)pid, 0, 0);
+int kill(int pid, int sig) {
+    return (int)syscall3(SYS_KILL, (u64)pid, (u64)sig, 0);
+}
+
+extern void __sigreturn(void);          // crt0.asm
+
+sighandler_t sigaction(int sig, sighandler_t fn, int flags) {
+    return (sighandler_t)syscall5(SYS_SIGACTION, (u64)sig, (u64)fn, (u64)flags, (u64)__sigreturn, 0);
+}
+
+sighandler_t signal(int sig, sighandler_t fn) {
+    return sigaction(sig, fn, 0);
+}
+
+static const char* const sig_names[] = {
+    0, "HUP", "INT", 0, 0, 0, 0, 0, 0, "KILL", 0, 0, 0, "PIPE", 0, "TERM", 0, "CHLD", "CONT",
+    "STOP", "TSTP",
+};
+
+const char* signame(int sig) {
+    if (sig > 0 && sig < (int)(sizeof(sig_names) / sizeof(sig_names[0])) && sig_names[sig])
+        return sig_names[sig];
+    return "?";
+}
+
+int signum(const char* name) {
+    if (name[0] >= '0' && name[0] <= '9')
+        return atoi(name);
+    if (name[0] == 'S' && name[1] == 'I' && name[2] == 'G')
+        name += 3;
+    for (int i = 1; i < (int)(sizeof(sig_names) / sizeof(sig_names[0])); i++)
+        if (sig_names[i] && !strcmp(sig_names[i], name))
+            return i;
+    return -1;
 }
 
 int poll(pollfd* fds, int n, int timeout_ms) {
@@ -633,6 +665,8 @@ static void vfmt(const char* fmt, va_list ap) {
 int getkey(void) {
     u8 c;
     long n = read(STDIN, &c, 1);
+    if (n == EINTR)
+        return 0;                       // ожидание прервал сигнал (есть обработчик)
     return n == 1 ? c : -1;
 }
 

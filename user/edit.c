@@ -238,20 +238,55 @@ static void del(void) {
     }
 }
 
+static volatile int got_int = 0;
+
+static void on_int(int sig) {
+    (void)sig;
+    got_int = 1;                        // спросим в главном цикле
+}
+
+static int leave(void) {
+    reset_color();
+    clear_screen();
+    show_cursor(1);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
-        print("usage: run EDIT.ELF <file>\n");
+        print("usage: edit <file>\n");
         return 1;
     }
     filename = argv[1];
     load();
+    signal(SIGINT, on_int);             // Ctrl+C — не смерть, а вопрос о сохранении
     clear_screen();
     int quit_armed = 0;
     for (;;) {
         clamp_cursor();
         draw();
         int k = getkey();
-        if (k < 0)
+        if (k == 0 && got_int) {        // getkey прерван сигналом
+            got_int = 0;
+            if (!modified)
+                return leave();
+            strcpy(message, "save changes? y/n/Esc");
+            for (;;) {
+                draw();
+                int a = getkey();
+                if (a == 'y' || a == 'Y') {
+                    save();
+                    return leave();
+                }
+                if (a == 'n' || a == 'N')
+                    return leave();
+                if (a == KEY_ESC || a < 0)
+                    break;
+            }
+            message[0] = 0;
+            continue;
+        }
+        if (k <= 0)
             continue;
         if (k != KEY_CTRL('Q'))
             quit_armed = 0;
@@ -285,10 +320,7 @@ int main(int argc, char** argv) {
                 quit_armed = 1;
                 break;
             }
-            reset_color();
-            clear_screen();
-            show_cursor(1);
-            return 0;
+            return leave();
         default:
             if (k >= 32 && k < 127)
                 insert_char((char)k);

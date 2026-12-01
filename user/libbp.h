@@ -52,6 +52,8 @@ typedef unsigned char      u8;
 #define SYS_SETFG   42
 #define SYS_SYSINFO 43
 #define SYS_SYSCTL  44
+#define SYS_SIGACTION 45
+#define SYS_SIGRETURN 46
 
 #define STDIN  0
 #define STDOUT 1
@@ -133,10 +135,35 @@ int   accept(int fd, u32* ip, u32* port);   // ждёт соединения -> 
 // --- процессы ---
 // spawn: argv с нулём в конце; fds[3] — какие дескрипторы стать 0/1/2 ребёнка
 // (-1 или fds = 0 — свои 0/1/2); каталог — текущий
-#define WNOHANG 1
+#define WNOHANG   1
+#define WUNTRACED 2                     // wait вернёт 1, если ребёнок остановлен (*status = сигнал)
 int   spawn(const char* path, char** argv, const int fds[3]);   // pid или <0
-int   wait(int pid, int* status, int flags);    // 0, EAGAIN_ (WNOHANG, жив), <0 — не ребёнок
-int   kill(int pid);
+int   wait(int pid, int* status, int flags);    // 0, 1 (WUNTRACED, остановлен), EAGAIN_ (WNOHANG,
+                                                // жив), EINTR, <0 — не ребёнок
+// --- сигналы ---
+// Действие по умолчанию: HUP INT PIPE TERM KILL — завершить (код -номер),
+// STOP TSTP — остановить, CONT — продолжить, CHLD — ничего.
+// Обработчик fn(sig) вызывается «посреди» программы; ждущий read/wait/poll/accept
+// после него вернёт EINTR (с SA_RESTART — продолжит ждать). getkey() тогда вернёт 0.
+#define SIGHUP   1
+#define SIGINT   2                      // Ctrl+C
+#define SIGKILL  9                      // не перехватывается
+#define SIGPIPE  13                     // запись в канал без читателей
+#define SIGTERM  15                     // kill по умолчанию в sh
+#define SIGCHLD  17                     // ребёнок завершился или остановился
+#define SIGCONT  18                     // продолжить (fg, bg)
+#define SIGSTOP  19                     // остановить (не перехватывается)
+#define SIGTSTP  20                     // Ctrl+Z
+#define EINTR    (-4)
+#define SA_RESTART 1
+typedef void (*sighandler_t)(int);
+#define SIG_DFL ((sighandler_t)0)
+#define SIG_IGN ((sighandler_t)1)
+sighandler_t signal(int sig, sighandler_t fn);              // -> прежний обработчик
+sighandler_t sigaction(int sig, sighandler_t fn, int flags);
+int   kill(int pid, int sig);           // 0 или <0 (нет процесса)
+const char* signame(int sig);           // "INT", "TERM", ...
+int   signum(const char* name);         // "INT", "SIGINT", "2" -> 2; -1 — нет такого
 
 // poll: ждать, пока один из дескрипторов будет готов; -> число готовых, 0 — срок
 // вышел (timeout_ms < 0 — ждать всегда, 0 — только проверить)

@@ -572,7 +572,8 @@ static int run_builtin(int argc, char** argv) {
         vga_print("kernel: x86_64, ring 0/3, scheduler, int 0x80, ELF, pipes, BFS3, BGA,\n", a);
         vga_print("        RTC, PC speaker, COM1 log, IST for #DF,\n", a);
         vga_print("        e1000 (IRQ), ARP, IPv4, ICMP, UDP, DHCP, DNS, loopback,\n", a);
-        vga_print("        TCP client + server (listen/accept), spawn/wait/kill\n", a);
+        vga_print("        TCP client + server (listen/accept), spawn/wait/kill,\n", a);
+        vga_print("        tty/pty, poll, signals (handlers, stop/cont, SIGCHLD)\n", a);
     } else if (str_eq(c, "reboot")) {
         vga_print("rebooting...\n", ATTR_ERR);
         outb(0x64, 0xFE);                       // импульс на контроллере клавиатуры

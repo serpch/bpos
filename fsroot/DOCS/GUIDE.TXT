@@ -23,12 +23,19 @@ Pipes and redirection:
   ls; pwd          several commands;  echo $?  last exit code
   sh /DOCS/DEMO.SH run a script
 
+Jobs and signals:
+  Ctrl+C           interrupt the program (SIGINT); edit asks to save
+  Ctrl+Z           stop it (SIGTSTP);  fg - continue here, bg - in background
+  jobs, fg %1, bg %1, kill %1, kill -STOP 7, kill -CONT 7, kill -l
+  yes | head -n 3  yes dies from SIGPIPE when head exits
+  sigdemo          catches signals; sigdemo -c - self test
+
 Directories:
   cd DOCS, cd .., cd /, pwd, mkdir NEW, rmdir NEW
 
 Line editing:
   left/right, Home/End, Delete - edit the line
   up/down - history, Tab - complete names, Ctrl+L - clear screen
-  Ctrl+C - stop the running program (or drop the typed line)
+  Ctrl+C - drop the typed line; lines up to 160 chars scroll sideways
 
 Remote shell: telnetd &   then on the host: telnet localhost 2323

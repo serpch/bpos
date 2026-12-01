@@ -34,7 +34,12 @@ void cpu_idle(void);                    // hlt с разрешённым выт�
 void task_idle(void);                   // уступить CPU процессам или cpu_idle()
 void task_reap(void);                   // убрать завершившиеся процессы
 int  task_kill(int pid);                // 0 — убит, -1 — нет такого, -2 — pid 0
-int  task_wait_child(int pid, int* code);   // 0 — завершён, 1 — работает, -1 — не ребёнок
+int  task_wait_child(int pid, int* code, int untraced);   // 0 — завершён, 1 — работает,
+                                        // 2 — остановлен (untraced), -1 — не ребёнок
+int  task_signal(int pid, int sig);     // 0, -1 — нет процесса, -2 — pid 0, -3 — плохой сигнал
+struct sigstate* task_sigstate(void);   // сигналы текущей задачи (signal.c)
+int* task_restarting(void);
+u64  task_signal_default(struct frame* f, int sig);
 void task_ps(void);
 
 int  task_catches_intr(int pid);

@@ -7,11 +7,15 @@
 // Программа ищется как путь, ИМЯ.ELF или /BIN/ИМЯ.ELF и запускается
 // вызовом spawn: 0/1/2 ребёнка — файлы, каналы или терминал шелла.
 // Задание без & шелл делает передним планом терминала (setfg): только
-// оно читает клавиши, Ctrl+C убивает его, а шелл ждёт (wait). Сам шелл
-// просит Ctrl+C себе байтом (setfg с n = 0) — и сбрасывает строку.
+// оно читает клавиши, Ctrl+C (SIGINT) прерывает его, Ctrl+Z (SIGTSTP)
+// останавливает, а шелл ждёт (wait с WUNTRACED). Остановленное задание
+// продолжают fg (на переднем плане) и bg (в фоне) — сигналом SIGCONT.
+// О фоновых заданиях шелл узнаёт по SIGCHLD сразу, даже посреди набора
+// строки. Сам шелл просит Ctrl+C/Ctrl+Z себе байтами (setfg с n = 0).
 // Редактор строки: ←/→, Home/End, Del, Backspace, история ↑/↓, Tab —
-// дополнение команд и путей, Ctrl+L — очистить экран. Перерисовка — ANSI,
-// её понимает и консоль BpOS, и telnet-клиент.
+// дополнение команд и путей, Ctrl+L — очистить экран. Строка до 160
+// символов прокручивается по горизонтали в одной экранной строке.
+// Перерисовка — ANSI, её понимает и консоль BpOS, и telnet-клиент.
 #include "libbp.h"
 
 #define LINE_MAX   160
@@ -41,65 +45,155 @@ static int upper(int c) { return (c >= 'a' && c <= 'z') ? c - 32 : c; }
 // фоновые задания
 // ============================================================
 
+enum { J_RUNNING, J_STOPPED };
+
 struct job {
-    int  used, id;
+    int  used, id, state;
     int  pids[MAX_STAGES], n;
     int  done[MAX_STAGES];
+    int  code;                          // код последней стадии
     char cmd[48];
 };
 static struct job jobs[MAX_JOBS];
 static int next_job = 1;
+static int cur_job = 0;                 // %+ — последнее остановленное или запущенное
+static volatile int got_chld = 0;       // пришёл SIGCHLD
 
-static void job_add(const int* pids, int n, const char* cmd) {
-    for (int i = 0; i < MAX_JOBS; i++) {
-        struct job* j = &jobs[i];
-        if (j->used)
-            continue;
-        j->used = 1;
-        j->id = next_job++;
-        j->n = n;
-        for (int k = 0; k < n; k++) {
-            j->pids[k] = pids[k];
-            j->done[k] = 0;
-        }
-        int k = 0;
-        for (; cmd[k] && k < (int)sizeof(j->cmd) - 1; k++)
-            j->cmd[k] = cmd[k];
-        j->cmd[k] = 0;
-        printf("[%d]", j->id);
-        for (k = 0; k < n; k++)
-            printf(" %d", pids[k]);
-        printf("\n");
-        sleep_ms(50);                   // дать заданию напечатать приветствие до приглашения
-        return;
-    }
-    printf("sh: too many background jobs, not tracked\n");
+static void on_chld(int sig) {
+    (void)sig;
+    got_chld = 1;                       // разберёмся в главном цикле
 }
 
-// забрать завершившиеся фоновые задания (wait без ожидания) и сообщить
+// строка редактора сейчас на экране: перед сообщением о задании её стереть
+static int line_shown = 0, line_cleared = 0;
+
+static void before_report(void) {
+    if (line_shown && !line_cleared) {
+        print("\r\x1b[K");
+        line_cleared = 1;
+    }
+}
+
+static struct job* job_store(const struct job* src) {
+    for (int i = 0; i < MAX_JOBS; i++)
+        if (!jobs[i].used) {
+            jobs[i] = *src;
+            jobs[i].used = 1;
+            if (!jobs[i].id)
+                jobs[i].id = next_job++;
+            cur_job = jobs[i].id;
+            return &jobs[i];
+        }
+    return 0;
+}
+
+static void job_init(struct job* j, const int* pids, int n, const char* cmd) {
+    memset(j, 0, sizeof(*j));
+    j->n = n;
+    for (int k = 0; k < n; k++)
+        j->pids[k] = pids[k];
+    int k = 0;
+    for (; cmd[k] && k < (int)sizeof(j->cmd) - 1; k++)
+        j->cmd[k] = cmd[k];
+    while (k > 0 && (j->cmd[k - 1] == ' ' || j->cmd[k - 1] == '&'))
+        k--;                            // "spin &" -> "spin"
+    j->cmd[k] = 0;
+}
+
+static void job_add(const int* pids, int n, const char* cmd) {
+    struct job j;
+    job_init(&j, pids, n, cmd);
+    struct job* p = job_store(&j);
+    if (!p) {
+        printf("sh: too many jobs, not tracked\n");
+        return;
+    }
+    printf("[%d]", p->id);
+    for (int k = 0; k < n; k++)
+        printf(" %d", pids[k]);
+    printf("\n");
+    sleep_ms(50);                       // дать заданию напечатать приветствие до приглашения
+}
+
+// %N, %+, % или пусто — текущее задание
+static struct job* job_find(const char* spec) {
+    int id = cur_job;
+    if (spec && spec[0] == '%' && spec[1] >= '0' && spec[1] <= '9')
+        id = atoi(spec + 1);
+    else if (spec && spec[0] >= '0' && spec[0] <= '9')
+        id = atoi(spec);
+    for (int i = 0; i < MAX_JOBS; i++)
+        if (jobs[i].used && jobs[i].id == id)
+            return &jobs[i];
+    if (!spec || !strcmp(spec, "%") || !strcmp(spec, "%+"))
+        for (int i = MAX_JOBS - 1; i >= 0; i--)     // текущего нет — любое
+            if (jobs[i].used)
+                return &jobs[i];
+    return 0;
+}
+
+static const char* mark(struct job* j) {
+    return j->id == cur_job ? "+" : " ";
+}
+
+// ждать задание на переднем плане: 0 — все стадии завершились, 1 — остановлено (Ctrl+Z)
+static int wait_fg(struct job* j) {
+    for (int k = 0; k < j->n; k++)
+        while (!j->done[k]) {
+            int st = 0;
+            int r = wait(j->pids[k], &st, WUNTRACED);
+            if (r == EINTR)
+                continue;               // SIGCHLD от другого задания
+            if (r == 1)
+                return 1;
+            j->done[k] = 1;
+            if (r == 0 && k == j->n - 1)
+                j->code = st;
+        }
+    return 0;
+}
+
+// забрать завершившиеся и остановившиеся фоновые задания (wait без ожидания)
 static void jobs_reap(int report) {
     for (int i = 0; i < MAX_JOBS; i++) {
         struct job* j = &jobs[i];
         if (!j->used)
             continue;
-        int all = 1, code = 0;
+        int all = 1, stopped = 0;
         for (int k = 0; k < j->n; k++) {
-            if (!j->done[k]) {
-                int st = 0;
-                int r = wait(j->pids[k], &st, WNOHANG);
-                if (r == EAGAIN_) {
-                    all = 0;
-                    continue;
-                }
-                j->done[k] = 1;
-                if (r == 0)
-                    code = st;
+            if (j->done[k])
+                continue;
+            int st = 0;
+            int r = wait(j->pids[k], &st, WNOHANG | (j->state == J_RUNNING ? WUNTRACED : 0));
+            if (r == EAGAIN_ || r == EINTR) {
+                all = 0;
+                continue;
             }
+            if (r == 1) {
+                stopped = 1;
+                all = 0;
+                continue;
+            }
+            j->done[k] = 1;
+            if (r == 0 && k == j->n - 1)
+                j->code = st;
         }
         if (all) {
-            if (report)
-                printf("[%d] done (code %d)  %s\n", j->id, code, j->cmd);
+            if (report) {
+                before_report();
+                if (j->code < 0)
+                    printf("[%d] done (code %d, SIG%s)  %s\n", j->id, j->code, signame(-j->code), j->cmd);
+                else
+                    printf("[%d] done (code %d)  %s\n", j->id, j->code, j->cmd);
+            }
             j->used = 0;
+        } else if (stopped && j->state == J_RUNNING) {
+            j->state = J_STOPPED;
+            cur_job = j->id;
+            if (report) {
+                before_report();
+                printf("[%d]%s stopped  %s\n", j->id, mark(j), j->cmd);
+            }
         }
     }
 }
@@ -108,12 +202,61 @@ static void cmd_jobs(void) {
     jobs_reap(1);
     for (int i = 0; i < MAX_JOBS; i++)
         if (jobs[i].used) {
-            printf("[%d] running  pid", jobs[i].id);
-            for (int k = 0; k < jobs[i].n; k++)
-                if (!jobs[i].done[k])
-                    printf(" %d", jobs[i].pids[k]);
-            printf("  %s\n", jobs[i].cmd);
+            struct job* j = &jobs[i];
+            printf("[%d]%s %-8s pid", j->id, mark(j), j->state == J_STOPPED ? "stopped" : "running");
+            for (int k = 0; k < j->n; k++)
+                if (!j->done[k])
+                    printf(" %d", j->pids[k]);
+            printf("  %s\n", j->cmd);
         }
+}
+
+static void restore_terminal(void);
+
+// задание на передний план и ждать; код последней стадии или -SIGTSTP (остановлено снова)
+static int run_fg(struct job* j) {
+    int alive[MAX_STAGES], na = 0;
+    for (int k = 0; k < j->n; k++)
+        if (!j->done[k])
+            alive[na++] = j->pids[k];
+    if (interactive)
+        setfg(STDIN, alive, na);        // сначала передний план, потом «продолжай»
+    for (int k = 0; k < na; k++)
+        kill(alive[k], SIGCONT);
+    if (wait_fg(j)) {
+        j->state = J_STOPPED;
+        struct job* p = job_store(j);
+        restore_terminal();
+        if (p)
+            printf("\n[%d]+ stopped  %s\n", p->id, p->cmd);
+        else
+            printf("\nsh: too many jobs, stopped job not tracked\n");
+        return -SIGTSTP;
+    }
+    restore_terminal();
+    return j->code;
+}
+
+static int cmd_fg_bg(int argc, char** argv, int bg) {
+    struct job* p = job_find(argc > 1 ? argv[1] : 0);
+    if (!p) {
+        err(bg ? "bg" : "fg", "no such job");
+        return 1;
+    }
+    if (bg) {
+        p->state = J_RUNNING;
+        cur_job = p->id;
+        for (int k = 0; k < p->n; k++)
+            if (!p->done[k])
+                kill(p->pids[k], SIGCONT);
+        printf("[%d]+ %s &\n", p->id, p->cmd);
+        return 0;
+    }
+    struct job j = *p;                  // пока задание на переднем плане, его нет в таблице
+    p->used = 0;
+    j.state = J_RUNNING;
+    printf("%s\n", j.cmd);
+    return run_fg(&j);
 }
 
 // ============================================================
@@ -275,8 +418,8 @@ static int find_program(const char* name, char* out, int max) {
 // ============================================================
 
 static const char* const builtin_names[] = {
-    "cd", "pwd", "exit", "help", "echo", "kill", "sleep", "clear", "jobs", "uptime",
-    "date", "beep", "version", "reboot", "halt", "gui", 0,
+    "cd", "pwd", "exit", "help", "echo", "kill", "sleep", "clear", "jobs", "fg", "bg",
+    "uptime", "date", "beep", "version", "reboot", "halt", "gui", 0,
 };
 
 static int is_builtin(const char* c) {
@@ -290,13 +433,14 @@ static void cmd_help(void) {
     const char* hi = interactive ? "\x1b[1;33m" : "";
     const char* no = interactive ? "\x1b[0m" : "";
     printf("sh - BpOS user shell (/BIN/SH.ELF); 'exit' returns to the kernel shell\n");
-    printf("built-in: %scd pwd exit help echo kill sleep clear jobs uptime date beep\n", hi);
-    printf("          version reboot halt gui%s\n", no);
+    printf("built-in: %scd pwd exit help echo kill sleep clear jobs fg bg uptime date\n", hi);
+    printf("          beep version reboot halt gui%s\n", no);
     printf("programs: %sany name from /BIN: ls cat wc grep head tail sort more cp mv rm\n", hi);
     printf("          mkdir rmdir touch ps mem df dmesg ifconfig ping nslookup wget nc\n");
     printf("          httpd telnetd edit snake clock paint life calc play sh%s\n", no);
     printf("syntax:   %scmd args | cmd > FILE  >> FILE  < FILE  &  ;  $?  \"quoted\"%s\n", hi, no);
-    printf("keys:     %s<- -> Home End Del, Up/Down history, Tab completion, Ctrl+C, Ctrl+L%s\n", hi, no);
+    printf("keys:     %s<- -> Home End Del, Up/Down history, Tab completion, Ctrl+L%s\n", hi, no);
+    printf("jobs:     %sCtrl+C interrupt, Ctrl+Z stop, fg/bg [%%N], jobs, kill [-SIG] %%N%s\n", hi, no);
     printf("scripts:  %ssh FILE, sh -c \"line\"%s\n", hi, no);
 }
 
@@ -335,30 +479,47 @@ static int parse_num(const char* s, u32* out) {
 }
 
 static void cmd_kill(int argc, char** argv) {
-    if (argc < 2) {
-        printf("usage: kill PID... | %%JOB...\n");
+    int sig = SIGTERM, i = 1;
+    if (argc > 1 && !strcmp(argv[1], "-l")) {
+        static const int list[] = { SIGHUP, SIGINT, SIGKILL, SIGPIPE, SIGTERM, SIGCHLD, SIGCONT,
+                                    SIGSTOP, SIGTSTP };
+        for (u64 k = 0; k < sizeof(list) / sizeof(list[0]); k++)
+            printf("%2d %s\n", list[k], signame(list[k]));
         return;
     }
-    for (int i = 1; i < argc; i++) {
+    if (argc > 1 && argv[1][0] == '-') {
+        sig = signum(argv[1] + 1);
+        if (sig <= 0 || sig >= 32) {
+            err("kill: unknown signal", argv[1]);
+            return;
+        }
+        i = 2;
+    }
+    if (i >= argc) {
+        printf("usage: kill [-SIG] PID... | %%JOB...   (kill -l - signals)\n");
+        return;
+    }
+    for (; i < argc; i++) {
         u32 v;
-        if (argv[i][0] == '%' && parse_num(argv[i] + 1, &v) == 0) {
-            int found = 0;
-            for (int k = 0; k < MAX_JOBS; k++)
-                if (jobs[k].used && jobs[k].id == (int)v) {
-                    for (int p = 0; p < jobs[k].n; p++)
-                        if (!jobs[k].done[p])
-                            kill(jobs[k].pids[p]);
-                    found = 1;
-                }
-            if (!found)
+        if (argv[i][0] == '%') {
+            struct job* j = job_find(argv[i]);
+            if (!j) {
                 err("kill: no such job", argv[i]);
+                continue;
+            }
+            for (int p = 0; p < j->n; p++)
+                if (!j->done[p])
+                    kill(j->pids[p], sig);
+            if (sig == SIGCONT)
+                j->state = J_RUNNING;
         } else if (parse_num(argv[i], &v) == 0) {
-            if (kill((int)v) != 0)
+            if (kill((int)v, sig) != 0)
                 err("kill: no such process", argv[i]);
         } else {
             err("kill: bad pid", argv[i]);
         }
     }
+    sleep_ms(20);                       // дать сигналу сработать, чтобы jobs_reap увидел итог
 }
 
 static void print_2d(u32 v) {
@@ -383,6 +544,11 @@ static int run_builtin(int argc, char** argv) {
         u32 code = 0;
         if (argc > 1)
             parse_num(argv[1], &code);
+        for (int i = 0; i < MAX_JOBS; i++)      // остановленные задания без шелла не продолжить
+            if (jobs[i].used && jobs[i].state == J_STOPPED)
+                for (int k = 0; k < jobs[i].n; k++)
+                    if (!jobs[i].done[k])
+                        kill(jobs[i].pids[k], SIGKILL);
         exit((int)code);
     } else if (!strcmp(c, "help")) {
         cmd_help();
@@ -404,6 +570,8 @@ static int run_builtin(int argc, char** argv) {
         print("\x1b[0m\x1b[2J\x1b[H");
     } else if (!strcmp(c, "jobs")) {
         cmd_jobs();
+    } else if (!strcmp(c, "fg") || !strcmp(c, "bg")) {
+        rc = cmd_fg_bg(argc, argv, c[0] == 'b');
     } else if (!strcmp(c, "uptime")) {
         u64 t = uptime_ticks();
         u32 s = (u32)(t / 100);
@@ -427,7 +595,7 @@ static int run_builtin(int argc, char** argv) {
         char v[64];
         sysinfo(SI_VERSION, 0, v, sizeof(v));
         printf("%s\n", v);
-        printf("shell: /BIN/SH.ELF (user mode), terminals: console + pty, poll\n");
+        printf("shell: /BIN/SH.ELF (user mode), terminals: console + pty, poll, signals, job control\n");
     } else if (!strcmp(c, "reboot")) {
         sysctl(SYSCTL_REBOOT);
     } else if (!strcmp(c, "halt")) {
@@ -561,7 +729,7 @@ static int run_pipeline(struct stage* st, int n, int bg, const char* cmdtext) {
         close(out_fd);
     if (rc) {
         for (int i = 0; i < started; i++) {
-            kill(pids[i]);
+            kill(pids[i], SIGKILL);
             wait(pids[i], 0, 0);
         }
         return rc;
@@ -570,16 +738,20 @@ static int run_pipeline(struct stage* st, int n, int bg, const char* cmdtext) {
         job_add(pids, n, cmdtext);
         return 0;
     }
+    struct job j;
+    job_init(&j, pids, n, cmdtext);
     if (interactive)
-        setfg(STDIN, pids, n);          // клавиши и Ctrl+C — заданию
-    for (int i = 0; i < n; i++) {
-        int st_code = 0;
-        wait(pids[i], &st_code, 0);
-        if (i == n - 1)
-            rc = st_code;
+        setfg(STDIN, pids, n);          // клавиши, Ctrl+C и Ctrl+Z — заданию
+    if (wait_fg(&j)) {                  // Ctrl+Z: задание остановлено
+        j.state = J_STOPPED;
+        struct job* p = job_store(&j);
+        restore_terminal();
+        if (p)
+            printf("\n[%d]+ stopped  %s\n", p->id, p->cmd);
+        return -SIGTSTP;
     }
     restore_terminal();
-    return rc;
+    return j.code;
 }
 
 static void execute_one(char* s) {
@@ -632,11 +804,16 @@ static int prompt_w = 0;
 static char history[HIST_MAX][LINE_MAX];
 static int hist_count = 0, hist_pos = 0;
 
+static int off = 0;                     // первый видимый символ (горизонтальная прокрутка)
+
 static int max_len(void) {
-    int m = SCREEN - 1 - prompt_w;      // строка помещается в экранную строку
-    if (m > LINE_MAX - 1)
-        m = LINE_MAX - 1;
-    return m < 8 ? 8 : m;
+    return LINE_MAX - 1;
+}
+
+// ширина окна строки: приглашение + окно < 80 колонок, переносов нет
+static int win_w(void) {
+    int w = SCREEN - 1 - prompt_w;
+    return w < 10 ? 10 : w;
 }
 
 static void prompt(void) {
@@ -645,20 +822,33 @@ static void prompt(void) {
         strcpy(cwd, "?");
     printf("\x1b[1;34m%s\x1b[1;36m> \x1b[0m", cwd);
     prompt_w = (int)strlen(cwd) + 2;
+    off = 0;
 }
 
-// перерисовать строку целиком: в начало, приглашение, текст, стереть хвост, курсор
+// перерисовать строку: в начало, приглашение, видимая часть, стереть хвост, курсор
 static void redraw(void) {
+    int w = win_w();
+    if (pos < off + (off > 0))          // курсор не должен стоять на маркере '<'
+        off = pos > 0 ? pos - 1 : 0;
+    if (pos > off + w)
+        off = pos - w;
+    if (off > 0 && len - off < w) {     // стёрли в конце — показать больше слева
+        off = len - w;
+        if (off < 0)
+            off = 0;
+    }
     char cwd[128];
     if (getcwd(cwd, sizeof(cwd)) < 0)
         strcpy(cwd, "?");
     char buf[LINE_MAX + 200];
     int k = snprintf(buf, sizeof(buf), "\r\x1b[1;34m%s\x1b[1;36m> \x1b[0m", cwd);
-    for (int i = 0; i < len; i++)
-        buf[k++] = line[i];
+    prompt_w = (int)strlen(cwd) + 2;
+    int end = len < off + w ? len : off + w;
+    for (int i = off; i < end; i++)
+        buf[k++] = (i == off && off > 0) ? '<' : line[i];    // '<' — слева есть ещё
     k += snprintf(buf + k, sizeof(buf) - (u64)k, "\x1b[K");
-    if (len > pos)
-        k += snprintf(buf + k, sizeof(buf) - (u64)k, "\x1b[%dD", len - pos);
+    if (end > pos)
+        k += snprintf(buf + k, sizeof(buf) - (u64)k, "\x1b[%dD", end - pos);
     write(STDOUT, buf, (u64)k);
 }
 
@@ -679,14 +869,15 @@ static void insert_text(const char* s, int n) {
         write(STDOUT, "\a", 1);
         return;
     }
+    int at_end = pos == len;
     for (int i = len - 1; i >= pos; i--)
         line[i + n] = line[i];
     for (int i = 0; i < n; i++)
         line[pos + i] = s[i];
     len += n;
     pos += n;
-    if (pos == len)
-        write(STDOUT, s, (u64)n);       // дописали в конец — просто напечатать
+    if (at_end && pos - off <= win_w())
+        write(STDOUT, s, (u64)n);       // дописали в конец и влезло — просто напечатать
     else
         redraw();
 }
@@ -700,6 +891,21 @@ static void delete_at(int p) {
     if (pos > p)
         pos--;
     redraw();
+}
+
+static void move_to(int p) {
+    int old = pos;
+    pos = p;
+    if (pos >= off && pos <= off + win_w() && (off == 0 || pos > off)) {
+        if (pos == old - 1)
+            print("\x1b[D");
+        else if (pos == old + 1)
+            print("\x1b[C");
+        else
+            redraw();
+    } else {
+        redraw();                       // курсор вышел из окна — прокрутить
+    }
 }
 
 static void history_add(const char* s) {
@@ -835,23 +1041,73 @@ static void complete(void) {
     redraw();
 }
 
+// клавиши, набранные заранее (пока шло задание): забраны перед приглашением,
+// без устаревших KEY_REDRAW — их мог прислать ребёнок, печатавший до setfg
+static int ahead[64];
+static int n_ahead = 0, ahead_pos = 0;
+
+static void drain_typeahead(void) {
+    u8 c;
+    long r;
+    while (n_ahead < 64 && (r = read(STDIN | READ_NONBLOCK, &c, 1)) != EAGAIN_ && r != EINTR) {
+        if (r != 1) {
+            ahead[n_ahead++] = -1;      // Ctrl+D уже прочитан — не потерять
+            break;
+        }
+        if (c != KEY_REDRAW)
+            ahead[n_ahead++] = c;
+    }
+}
+
+static int next_key(void) {
+    if (ahead_pos < n_ahead) {
+        int c = ahead[ahead_pos++];
+        if (ahead_pos == n_ahead)
+            n_ahead = ahead_pos = 0;
+        return c;
+    }
+    return getkey();
+}
+
 // прочитать строку с редактированием; -1 — конец ввода (Ctrl+D на пустой строке, обрыв)
 static int edit_line(void) {
     len = pos = 0;
     hist_pos = hist_count;
     int eofs = 0;
     for (;;) {
-        int c = getkey();
+        line_shown = 1;
+        int c = next_key();
+        if (c == 0 || c == KEY_REDRAW) {    // сигнал (SIGCHLD) или чужой вывод испортил строку
+            line_cleared = c == KEY_REDRAW; // курсор уже в начале новой строки
+            if (got_chld) {
+                got_chld = 0;
+                jobs_reap(1);
+            }
+            if (line_cleared)
+                redraw();
+            line_cleared = 0;
+            continue;
+        }
         if (c < 0) {                    // Ctrl+D: на пустой строке — выход; два EOF подряд — обрыв
-            if (len == 0 || ++eofs > 1)
+            if (len == 0 || ++eofs > 1) {
+                line_shown = 0;
                 return -1;
+            }
             continue;
         }
         eofs = 0;
         switch (c) {
         case KEY_ENTER:
             line[len] = 0;
+            if (off > 0 || len > off + win_w()) {
+                pos = len;
+                off = 0;                // показать строку целиком перед выполнением
+                char cwd[128];
+                getcwd(cwd, sizeof(cwd));
+                printf("\r\x1b[1;34m%s\x1b[1;36m> \x1b[0m%s\x1b[K", cwd, line);
+            }
             printf("\n");
+            line_shown = 0;
             return len;
         case KEY_BACKSPACE:
         case 127:
@@ -859,10 +1115,10 @@ static int edit_line(void) {
                 delete_at(pos - 1);
             break;
         case KEY_DEL:   delete_at(pos); break;
-        case KEY_LEFT:  if (pos > 0) { pos--; print("\x1b[D"); } break;
-        case KEY_RIGHT: if (pos < len) { pos++; print("\x1b[C"); } break;
-        case KEY_HOME:  pos = 0; redraw(); break;
-        case KEY_END:   pos = len; redraw(); break;
+        case KEY_LEFT:  if (pos > 0) move_to(pos - 1); break;
+        case KEY_RIGHT: if (pos < len) move_to(pos + 1); break;
+        case KEY_HOME:  move_to(0); break;
+        case KEY_END:   move_to(len); break;
         case KEY_TAB:   complete(); break;
         case KEY_UP:
             if (hist_pos > 0 && hist_pos > hist_count - HIST_MAX) {
@@ -928,9 +1184,12 @@ int main(int argc, char** argv) {
     if (!interactive)
         return run_file(STDIN);
 
-    setfg(STDIN, 0, 0);                 // Ctrl+C на приглашении — мне (сбросить строку)
+    setfg(STDIN, 0, 0);                 // Ctrl+C/Ctrl+Z на приглашении — мне байтами
+    signal(SIGCHLD, on_chld);           // о фоновых заданиях — сразу (getkey вернёт 0)
     for (;;) {
+        got_chld = 0;
         jobs_reap(1);
+        drain_typeahead();
         prompt();
         int n = edit_line();
         if (n < 0) {

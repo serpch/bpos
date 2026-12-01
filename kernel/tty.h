@@ -37,5 +37,7 @@ int  pty_poll(struct tty* t, int master, int pid);         // 1 — читать
 int  tty_setfg(struct tty* t, int caller, int via_master, const int* pids, int n);
 int  tty_task_exited(int pid);          // 1 — был на переднем плане консоли
 void tty_detach(int pid);               // процесс ушёл в окно: консоль ему не нужна
+void tty_task_stopped(int pid);         // Ctrl+Z / SIGSTOP: снять с переднего плана
+void tty_output_done(struct tty* t, int pid, const u8* s, u32 len);   // KEY_REDRAW шеллу
 
 #endif

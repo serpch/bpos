@@ -19,5 +19,6 @@
 #define KEY_HOME  0x84
 #define KEY_END   0x85
 #define KEY_DEL   0x86
+#define KEY_REDRAW 0x8F                 // терминал: фоновый вывод испортил строку — перерисовать
 
 #endif

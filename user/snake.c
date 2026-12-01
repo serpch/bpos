@@ -1,6 +1,8 @@
-// SNAKE.ELF — «змейка» в текстовом режиме: run SNAKE.ELF
+// SNAKE.ELF — «змейка» в текстовом режиме: snake
 // Стрелки — направление, q или Ctrl+C — выход, r — заново после проигрыша.
 // Клавиши читаются без ожидания (READ_NONBLOCK), темп задаёт sleep.
+// Ctrl+Z останавливает игру (SIGTSTP), fg продолжает: обработчик SIGCONT
+// просит перерисовать поле — шелл за это время мог исписать экран.
 #include "libbp.h"
 
 #define FX 1                            // поле внутри рамки: x 1..78, y 2..22
@@ -16,6 +18,12 @@ static int food_x, food_y;
 static int score;
 static u8 occupied[FH][FW];
 static u64 seed;
+static volatile int need_redraw = 0;
+
+static void on_cont(int sig) {
+    (void)sig;
+    need_redraw = 1;                    // рисуем не в обработчике, а в главном цикле
+}
 
 static u64 rnd(void) {
     seed = seed * 6364136223846793005ull + 1442695040888963407ull;
@@ -44,7 +52,7 @@ static void place_food(void) {
     put(FX + food_x, FY + food_y, '*', RED, 1);
 }
 
-static void new_game(void) {
+static void draw_frame(void) {
     clear_screen();
     show_cursor(0);
     goto_xy(0, 0);
@@ -59,6 +67,21 @@ static void new_game(void) {
         put(0, y, '#', BLUE, 1);
         put(FW + 1, y, '#', BLUE, 1);
     }
+}
+
+// всё поле заново: рамка, змейка, еда, счёт (после fg)
+static void redraw_all(void) {
+    draw_frame();
+    for (int i = 0; i < len; i++) {
+        int k = (head - i + MAXLEN) % MAXLEN;
+        put(FX + sx[k], FY + sy[k], i == 0 ? '@' : 'o', GREEN, 1);
+    }
+    put(FX + food_x, FY + food_y, '*', RED, 1);
+    draw_status();
+}
+
+static void new_game(void) {
+    draw_frame();
     memset(occupied, 0, sizeof(occupied));
     len = 4;
     head = len - 1;
@@ -115,9 +138,14 @@ static void quit(void) {
 
 int main(void) {
     seed = uptime_ticks() * 2654435761ull + 1;
+    signal(SIGCONT, on_cont);
     new_game();
     for (;;) {
         int k;
+        if (need_redraw) {
+            need_redraw = 0;
+            redraw_all();
+        }
         while ((k = poll_key()) >= 0) {
             if (k == 'q' || k == 'Q' || k == KEY_ESC)
                 quit();

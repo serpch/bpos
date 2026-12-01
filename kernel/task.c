@@ -27,6 +27,7 @@
 #include "appwin.h"
 #include "klog.h"
 #include "tty.h"
+#include "signal.h"
 
 #define KSTACK_SIZE (16 * 1024)
 
@@ -48,12 +49,25 @@ struct task {
     int  catch_intr;        // Ctrl+C на терминале — байтом 3, а не kill (шелл)
     int  poll_on;           // poll ждёт со сроком poll_deadline
     u32  poll_deadline;
+    struct sigstate sig;    // обработчики и ждущие сигналы
+    int  stopped;           // остановлен (SIGSTOP/SIGTSTP): планировщик пропускает
+    int  stop_reported;     // родитель уже узнал об остановке (wait WUNTRACED)
+    int  restarting;        // кадр перемотан на int 0x80 (ждущий вызов повторится)
 };
 
 static struct task tasks[MAX_TASKS];
 static int cur = 0;
 static int next_pid = 1;
 static volatile int task0_idle = 0;
+
+static u64 schedule(struct frame* f);
+
+// родителю-процессу — SIGCHLD (ребёнок вышел, погиб или остановился)
+static void notify_parent(int i) {
+    int pp = tasks[i].parent;
+    if (pp > 0)
+        task_signal(pp, SIGCHLD);
+}
 
 static const u8 MSG = 0x0B;             // светло-голубой на чёрном
 static const u8 ERR = 0x0C;             // светло-красный на чёрном
@@ -106,6 +120,12 @@ int task_spawn_user(const char* name, u64 cr3, u64 entry, u64 user_rsp,
     t->released = 0;
     t->catch_intr = 0;
     t->poll_on = 0;
+    t->stopped = t->stop_reported = t->restarting = 0;
+    {
+        u8* z = (u8*)&t->sig;
+        for (u32 k = 0; k < sizeof(t->sig); k++)
+            z[k] = 0;
+    }
     fd_init_task(slot);                 // 0/1/2 — консоль; шелл может подменить
 
     // начальный кадр: iretq из него прыгнет в entry в ring 3
@@ -144,7 +164,7 @@ static u64 schedule(struct frame* f) {
     int next = -1;
     for (int i = 1; i <= MAX_TASKS; i++) {
         int j = (cur + i) % MAX_TASKS;
-        if (tasks[j].state == T_READY) {
+        if (tasks[j].state == T_READY && !tasks[j].stopped) {
             next = j;
             break;
         }
@@ -193,6 +213,7 @@ u64 task_wait_input(struct frame* f) {
     if (cur == 0)
         return (u64)(uptr)f;
     f->rip -= 2;
+    tasks[cur].restarting = 1;          // сигнал с обработчиком может прервать: EINTR
     tasks[cur].state = T_WAIT_INPUT;
     return schedule(f);
 }
@@ -242,8 +263,9 @@ u64 task_exit(struct frame* f, int code) {
         return (u64)(uptr)f;
     tasks[cur].exit_code = code;
     tasks[cur].state = T_ZOMBIE;        // стек и память освободит task_reap()
-    if (tty_task_exited(tasks[cur].pid) && code == 0)
-        tasks[cur].reported = 1;        // штатный выход программы переднего плана — без сообщения
+    if (tty_task_exited(tasks[cur].pid) && (code == 0 || code == -SIGINT || code == -SIGKILL))
+        tasks[cur].reported = 1;        // штатный выход или Ctrl+C программы переднего плана — без сообщения
+    notify_parent(cur);
     task_wake_input();                  // родитель может ждать в wait
     return schedule(f);
 }
@@ -278,6 +300,7 @@ u64 task_fault(struct frame* f, const char* what, u64 addr) {
     t->reported = 1;
     t->state = T_ZOMBIE;
     tty_task_exited(t->pid);
+    notify_parent(cur);
     task_wake_input();
     return schedule(f);
 }
@@ -292,7 +315,7 @@ void cpu_idle(void) {
 
 void task_idle(void) {
     for (int i = 1; i < MAX_TASKS; i++)
-        if (tasks[i].state == T_READY) {
+        if (tasks[i].state == T_READY && !tasks[i].stopped) {
             // уступить процессам: int 0x80 (yield) работает и из ring 0
             __asm__ volatile("int $0x80" :: "a"(2ull) : "memory");
             return;
@@ -358,15 +381,22 @@ void task_reap(void) {
     }
 }
 
-// wait(pid): 0 — завершён (*code), 1 — ещё работает, -1 — не наш ребёнок
-int task_wait_child(int pid, int* code) {
+// wait(pid): 0 — завершён (*code), 1 — ещё работает, 2 — остановлен (*code = сигнал,
+// только с untraced, один раз), -1 — не наш ребёнок
+int task_wait_child(int pid, int* code, int untraced) {
     int me = tasks[cur].pid;
     for (int i = 1; i < MAX_TASKS; i++) {
         struct task* t = &tasks[i];
         if (t->state == T_FREE || t->pid != pid || t->parent != me)
             continue;
-        if (t->state != T_ZOMBIE)
+        if (t->state != T_ZOMBIE) {
+            if (untraced && t->stopped && !t->stop_reported) {
+                t->stop_reported = 1;
+                *code = SIGTSTP;
+                return 2;
+            }
             return 1;
+        }
         if (!t->released && t->exit_code != -1)
             klog("proc: pid %d %s exited, code %d", t->pid, t->name, t->exit_code);
         task_release(i);
@@ -377,27 +407,100 @@ int task_wait_child(int pid, int* code) {
     return -1;
 }
 
+// завершить задачу i (не текущую) с кодом code
+static void terminate(int i, int code) {
+    struct task* t = &tasks[i];
+    t->exit_code = code;
+    t->reported = 0;
+    t->state = T_ZOMBIE;
+    t->stopped = 0;
+    if (tty_task_exited(t->pid) && (code == -SIGINT || code == -SIGKILL))
+        t->reported = 1;                // Ctrl+C / kill программы переднего плана — без сообщения
+    notify_parent(i);
+    task_wake_input();
+}
+
 int task_kill(int pid) {
+    return task_signal(pid, SIGKILL);
+}
+
+// остановить / продолжить задачу i
+static void stop_task(int i) {
+    struct task* t = &tasks[i];
+    if (t->stopped)
+        return;
+    t->stopped = 1;
+    t->stop_reported = 0;
+    tty_task_stopped(t->pid);           // клавиши — снова шеллу
+    notify_parent(i);
+    task_wake_input();                  // родитель ждёт в wait (WUNTRACED)
+}
+
+static void cont_task(int i) {
+    tasks[i].stopped = 0;
+    tasks[i].stop_reported = 0;
+}
+
+static int default_kills(int sig) {
+    return sig == SIGHUP || sig == SIGINT || sig == SIGPIPE || sig == SIGTERM || sig == SIGKILL;
+}
+
+// отправить сигнал: 0 — доставлен, -1 — нет такого процесса, -2 — pid 0, -3 — плохой номер
+int task_signal(int pid, int sig) {
     if (pid == 0)
         return -2;
-    for (int i = 1; i < MAX_TASKS; i++) {
-        struct task* t = &tasks[i];
-        if (t->state != T_FREE && t->state != T_ZOMBIE && t->pid == pid) {
-            // убивает задача 0, значит цель сейчас не выполняется
-            t->exit_code = -9;
-            t->reported = 0;
-            t->state = T_ZOMBIE;
-            if (tty_task_exited(pid))
-                t->reported = 1;        // Ctrl+C / kill программы переднего плана — без сообщения
-            task_wake_input();
-            return 0;
-        }
+    if (sig <= 0 || sig >= NSIG)
+        return -3;
+    int i = task_slot_of_pid(pid);
+    if (i < 0 || tasks[i].state == T_ZOMBIE)
+        return -1;
+    struct task* t = &tasks[i];
+    u64 h = t->sig.handler[sig];
+    if (sig == SIGKILL || sig == SIGSTOP)
+        h = SIG_DFL;                    // не перехватываются
+    if (sig == SIGCONT)
+        cont_task(i);
+    if (h == SIG_IGN)
+        return 0;
+    if (h == SIG_DFL && sig != SIGCONT && sig != SIGCHLD && i != cur) {
+        if (default_kills(sig))
+            terminate(i, -sig);
+        else
+            stop_task(i);               // STOP, TSTP
+        return 0;
     }
-    return -1;
+    if (h == SIG_DFL && (sig == SIGCONT || sig == SIGCHLD))
+        return 0;
+    // обработчик (или действие по умолчанию для текущей задачи — при возврате в ring 3)
+    t->sig.pending |= 1u << sig;
+    if (t->state == T_WAIT_INPUT || t->state == T_SLEEPING)
+        t->state = T_READY;             // прервать ожидание
+    return 0;
+}
+
+// --- для signal.c ---
+
+struct sigstate* task_sigstate(void) {
+    return &tasks[cur].sig;
+}
+
+int* task_restarting(void) {
+    return &tasks[cur].restarting;
+}
+
+// действие по умолчанию над текущей задачей (сигнал себе): новый rsp кадра
+u64 task_signal_default(struct frame* f, int sig) {
+    if (default_kills(sig))
+        return task_exit(f, -sig);
+    if (sig == SIGSTOP || sig == SIGTSTP) {
+        stop_task(cur);
+        return schedule(f);
+    }
+    return (u64)(uptr)f;
 }
 
 void task_ps(void) {
-    static const char* const names[] = { "free", "ready", "run", "sleep", "zombie", "input" };
+    static const char* const names[] = { "free", "ready", "run", "sleep", "zombie", "input" };   // + stop
     u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
     u8 head = vga_attr(VGA_YELLOW, VGA_BLACK);
     vga_print("PID  STATE   CPU(s)  NAME\n", head);
@@ -476,7 +579,7 @@ int task_info(int i, struct task_info* o) {
         return -1;
     o->pid = t->pid;
     o->parent = t->parent;
-    o->state = t->state;
+    o->state = t->stopped && t->state != T_ZOMBIE ? 6 : t->state;   // 6 — остановлен
     o->ticks = t->ticks;
     o->mem = (u32)(t->brk - t->brk_base);
     for (int k = 0; k < 16; k++)

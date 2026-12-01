@@ -7,6 +7,7 @@
 [BITS 64]
 
 global _start
+global __sigreturn
 extern main
 
 section .text._start
@@ -18,3 +19,10 @@ _start:
     int 0x80
 .hang:
     jmp .hang               ; сюда не попадаем
+
+; сюда возвращается обработчик сигнала (адрес кладёт ядро): rsp указывает на
+; сохранённый кадр прерванного кода, sigreturn (46) восстанавливает его
+__sigreturn:
+    mov eax, 46
+    int 0x80
+    jmp _start.hang

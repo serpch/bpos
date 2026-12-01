@@ -12,6 +12,7 @@
 #include "gui.h"
 #include "gfx.h"
 #include "klog.h"
+#include "signal.h"
 
 #define IDT_ENTRIES 256
 #define IRQ0_VECTOR 32          // IRQ0 (таймер) после ремапа -> вектор 32
@@ -192,7 +193,7 @@ int irq_enable(int irq) {
 }
 
 // вызывается из int_common (interrupts.asm); возвращает кадр для iretq
-u64 int_dispatch(struct frame* f) {
+static u64 dispatch(struct frame* f) {
     u64 v = f->vector;
     if (v < 32) {
         if (!FRAME_FROM_USER(f))
@@ -225,4 +226,9 @@ u64 int_dispatch(struct frame* f) {
         return syscall_dispatch(f);
     }
     return (u64)(uptr)f;
+}
+
+// вход из int_common: обработать и перед возвратом в ring 3 доставить сигналы
+u64 int_dispatch(struct frame* f) {
+    return signal_deliver(dispatch(f));
 }
