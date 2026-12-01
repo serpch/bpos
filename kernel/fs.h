@@ -3,13 +3,13 @@
 
 #include "types.h"
 
-// BFS3: дерево каталогов поверх плоской таблицы записей, у записей — время изменения.
+// BFS4: блоки по 4 КБ, битовая карта, у файла — прямые и косвенные указатели;
+// дерево каталогов поверх плоской таблицы записей, у записей — время изменения.
 // Каталог задаётся индексом записи; FS_ROOT — корень. Пути — "/A/B",
 // относительные (от cwd), с "." и ".."; регистр имён не важен.
 
 #define FS_ROOT        (-1)
-#define FS_MAX_ENTRIES 256
-#define FS_MAX_SIZE    (1024 * 1024)    // предел размера файла
+#define FS_MAX_SIZE    (64 * 1024 * 1024)   // предел размера файла (на деле — размер диска)
 
 // коды ошибок (все < -1, чтобы не путаться с FS_ROOT)
 #define FS_E_TOO_BIG  (-2)
@@ -39,6 +39,16 @@ int  fs_stat(const char* path, int cwd, u32* size, int* isdir);
 int  fs_stat_time(const char* path, int cwd, u32* size, int* isdir, u32* mtime);
 int  fs_exists(const char* path, int cwd);         // существует ли файл (не каталог)
 
+// открытый файл: индекс записи; читать и писать — по блокам через кэш
+int  fs_open_entry(const char* path, int cwd, int create, int trunc);   // индекс или FS_E_*
+void fs_close_entry(int id);            // последнее закрытие удалённого файла освобождает блоки
+long fs_pread(int id, u32 off, void* buf, u32 len);         // байт прочитано или FS_E_*
+long fs_pwrite(int id, u32 off, const void* buf, u32 len);  // байт записано или FS_E_*
+u32  fs_entry_size(int id);
+int  fs_sync(void);                     // кэш, bitmap и таблица — на диск
+void fs_sync_tick(void);                // из главного цикла: fs_sync раз в секунду
+int  fs_check(int fix, char* out, u32 max);   // fsck: число проблем, отчёт текстом
+
 void* fs_read(const char* path, int cwd, u32* size);          // kmalloc-буфер или 0
 int  fs_store(const char* path, int cwd, const void* data, u32 len);   // 0 или FS_E_*
 int  fs_unlink(const char* path, int cwd);
@@ -56,6 +66,8 @@ void fs_rm(const char* path, int cwd);
 void fs_mkdir_cmd(const char* path, int cwd);
 void fs_rmdir_cmd(const char* path, int cwd);
 void fs_df(void);
-int  fs_info(u32 out[7]);              // файлы, каталоги, макс. записей, КБ занято, всего, крупнейший, макс. файл
+void fs_check_cmd(int fix);
+int  fs_info(u32 out[7]);              // файлы, каталоги, макс. записей, КБ занято, КБ всего,
+                                        // размер блока, макс. файл (КБ)
 
 #endif

@@ -31,7 +31,7 @@ mkdir -p build
 # --- ядро: точка входа (asm) + стабы прерываний (asm) + C-код ---
 "$NASM" -f elf64 kernel/kernel_entry.asm -o build/kernel_entry.o
 "$NASM" -f elf64 kernel/interrupts.asm -o build/interrupts.o
-KERNEL_SRC="net/e1000 net/net net/arp net/ip net/icmp net/udp net/dhcp net/dns net/tcp vga klog rtc speaker idt gdt task vmm syscall file appwin elf pit event pci gfx mouse gui keyboard mem ata fs tty signal shell kernel"
+KERNEL_SRC="net/e1000 net/net net/arp net/ip net/icmp net/udp net/dhcp net/dns net/tcp vga klog rtc speaker idt gdt task vmm syscall file appwin elf pit event pci gfx mouse gui keyboard mem ata bcache fs tty signal shell kernel"
 KERNEL_OBJ=""
 for name in $KERNEL_SRC; do
     mkdir -p "build/$(dirname "$name")"
@@ -88,7 +88,7 @@ cp -rp fsroot/. build/fsroot/                  # -p: время изменени
 mkdir -p build/fsroot/BIN
 cp build/user/*.ELF build/fsroot/BIN/           # программы — в /BIN
 export MSYS2_ARG_CONV_EXCL='*'
-wsl -e python3 tools/mkfs.py build/fsroot build/fs.bin
+wsl -e python3 tools/mkfs.py build/fsroot build/fs.bin "${FS_MB:-32}"
 
 # --- образ: boot (LBA0) + kernel (LBA1..) + FS с LBA1024 ---
 cat build/boot.bin build/kernel.bin > build/bpos.img

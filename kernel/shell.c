@@ -391,7 +391,7 @@ static void cmd_help(void) {
     vga_print("sh", h);
     vga_print(" (/BIN/SH.ELF)\n", a);
     vga_print("built-in: ", a);
-    vga_print("cd pwd ls cat echo touch write rm mkdir rmdir df mem memtest\n", h);
+    vga_print("cd pwd ls cat echo touch write rm mkdir rmdir df fsck mem memtest\n", h);
     vga_print("          ps kill run uptime sleep date beep dmesg ifconfig dhcp clear gui exit\n", h);
     vga_print("          version reboot halt crashtest(df|pf - halts!)\n", h);
     vga_print("programs: ", a);
@@ -493,6 +493,8 @@ static int run_builtin(int argc, char** argv) {
         }
     } else if (str_eq(c, "df")) {
         fs_df();
+    } else if (str_eq(c, "fsck")) {
+        fs_check_cmd(argc > 1 && str_eq(argv[1], "-f"));
     } else if (str_eq(c, "mem")) {
         mem_print_stats();
     } else if (str_eq(c, "memtest")) {
@@ -569,17 +571,19 @@ static int run_builtin(int argc, char** argv) {
         }
     } else if (str_eq(c, "version")) {
         vga_print(BPOS_VERSION "\n",vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
-        vga_print("kernel: x86_64, ring 0/3, scheduler, int 0x80, ELF, pipes, BFS3, BGA,\n", a);
+        vga_print("kernel: x86_64, ring 0/3, scheduler, int 0x80, ELF, pipes, BFS4, BGA,\n", a);
         vga_print("        RTC, PC speaker, COM1 log, IST for #DF,\n", a);
         vga_print("        e1000 (IRQ), ARP, IPv4, ICMP, UDP, DHCP, DNS, loopback,\n", a);
         vga_print("        TCP client + server (listen/accept), spawn/wait/kill,\n", a);
         vga_print("        tty/pty, poll, signals (handlers, stop/cont, SIGCHLD)\n", a);
     } else if (str_eq(c, "reboot")) {
         vga_print("rebooting...\n", ATTR_ERR);
+        fs_sync();
         outb(0x64, 0xFE);                       // импульс на контроллере клавиатуры
         for (;;)
             __asm__ volatile("hlt");
     } else if (str_eq(c, "halt")) {
+        fs_sync();
         vga_print("system halted\n", ATTR_ERR);
         __asm__ volatile("cli");
         for (;;)
@@ -597,7 +601,7 @@ static int prefer_program(const char* c) {
 }
 
 static const char* const builtin_names[] = {
-    "cd", "pwd", "ls", "cat", "echo", "touch", "write", "rm", "mkdir", "rmdir", "df",
+    "cd", "pwd", "ls", "cat", "echo", "touch", "write", "rm", "mkdir", "rmdir", "df", "fsck",
     "mem", "memtest", "ps", "kill", "run", "uptime", "sleep", "clear", "gui", "exit",
     "version", "reboot", "halt", "help", "date", "beep", "dmesg", "crashtest",
     "ifconfig", "dhcp", 0,

@@ -186,10 +186,11 @@ int   setfg(int fd, const int* pids, int n);
 // сведения о системе (ps, mem, df, dmesg, version)
 #define SI_PROC    1                    // arg — слот: 0 — есть, -1 — пусто, -2 — конец
 #define SI_MEM     2                    // u32[3]: страниц всего, свободно, размер страницы
-#define SI_DISK    3                    // u32[7]: файлов, каталогов, макс. записей, КБ занято, всего,
-                                        //         крупнейший промежуток, макс. файл (КБ)
+#define SI_DISK    3                    // u32[7]: файлов, каталогов, макс. записей, КБ занято, КБ всего,
+                                        //         размер блока, макс. файл (КБ)
 #define SI_KLOG    4                    // arg — позиция; -> байт скопировано, 0 — конец
 #define SI_VERSION 5
+#define SI_FSCK    6                    // arg — исправлять; отчёт текстом в buf; -> число проблем
 typedef struct {
     int  pid, parent, state;            // state: 1 ready, 2 run, 3 sleep, 4 zombie, 5 input
     u32  ticks, mem;                    // процессорное время (тики), куча (байт)

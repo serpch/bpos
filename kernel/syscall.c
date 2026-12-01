@@ -555,6 +555,9 @@ u64 syscall_dispatch(struct frame* f) {
         case 4:                         // SI_KLOG: журнал с позиции arg
             r = klog_read((u32)f->rsi, (char*)(uptr)b, (u32)len);
             break;
+        case 6:                         // SI_FSCK: arg — исправлять; отчёт текстом в buf
+            r = fs_check((int)f->rsi, (char*)(uptr)b, (u32)len);
+            break;
         case 5: {                       // SI_VERSION
             const char* v = BPOS_VERSION;
             u64 i = 0;
@@ -571,6 +574,8 @@ u64 syscall_dispatch(struct frame* f) {
 
     case SYS_SYSCTL:
         // sysctl(op): 1 — перезагрузка, 2 — останов, 3 — рабочий стол вкл/выкл, 4 — DHCP заново
+        if (f->rdi == 1 || f->rdi == 2)
+            fs_sync();                  // кэш ФС — на диск до выключения
         if (f->rdi == 1) {
             klog("sysctl: reboot (pid %d)", task_current_pid());
             outb(0x64, 0xFE);

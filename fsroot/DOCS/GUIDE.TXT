@@ -13,6 +13,7 @@ Programs live in /BIN and run by name:
   sort F           sorted lines; more F  page by page
   cp A B, mv A B, rm F..., mkdir D, rmdir D, touch F, echo TEXT
   ps, mem, df, dmesg, ifconfig   system information
+  du [-s] DIR, fsck [-f]         disk usage, file system check
   edit F, snake    full-screen editor and game
 
 Pipes and redirection:

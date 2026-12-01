@@ -2,9 +2,9 @@
 // BpOS — дескрипторы, открытые файлы и каналы
 // Объекты со счётчиком ссылок: один файл или конец канала могут
 // держать несколько дескрипторов (dup2, наследование от шелла).
-//   файл  — содержимое целиком в буфере ядра; при последнем закрытии
-//           изменённый буфер записывается на диск (fs_store) — и при
-//           выходе процесса, иначе вывод `prog > FILE` пропал бы;
+//   файл  — номер записи ФС и позиция; read/write идут по блокам через
+//           кэш (fs_pread/fs_pwrite), запись сразу видна другим открывшим
+//           файл; при последнем закрытии кэш сбрасывается на диск;
 //   канал — кольцо на 4 КБ; чтение из пустого ждёт, пока есть писатели
 //           (иначе EOF), запись в полный ждёт, пока есть читатели
 //           (иначе -1). Ожидание — FD_WOULD_BLOCK: системный вызов
@@ -23,11 +23,9 @@
 
 struct ofile {
     int  refs;
-    char path[64];
-    int  cwd;
-    u8*  buf;
-    u32  size, cap, pos;
-    int  writable, dirty;
+    int  id;                            // запись ФС (fs_open_entry)
+    u32  pos;
+    int  writable, append;
 };
 
 struct pipe {
@@ -38,90 +36,36 @@ struct pipe {
 
 static struct fd_ref fds[MAX_TASKS][MAX_FD];
 
-static void copy(u8* d, const u8* s, u64 n) {
-    for (u64 i = 0; i < n; i++)
-        d[i] = s[i];
-}
 
-// --- файлы ---
-
-static int grow(struct ofile* f, u32 need) {
-    if (need <= f->cap)
-        return 0;
-    if (need > FS_MAX_SIZE)
-        return -1;
-    u32 cap = f->cap ? f->cap : 512;
-    while (cap < need)
-        cap *= 2;
-    if (cap > FS_MAX_SIZE)
-        cap = FS_MAX_SIZE;
-    u8* nb = (u8*)kmalloc(cap);
-    if (!nb)
-        return -1;
-    if (f->buf) {
-        copy(nb, f->buf, f->size);
-        kfree(f->buf);
-    }
-    f->buf = nb;
-    f->cap = cap;
-    return 0;
-}
+// --- файлы: читаются и пишутся по блокам (fs_pread/fs_pwrite), без буфера ---
 
 void* file_obj_open(const char* path, int cwd, int flags, int* err) {
     int acc = flags & 3;
-    u32 size = 0;
-    int isdir = 0;
-    int exists = fs_stat(path, cwd, &size, &isdir) == 0;
-    if (exists && isdir) {
-        *err = FS_E_ISDIR;
-        return 0;
-    }
-    if (!exists && !(flags & O_CREAT)) {
-        *err = FS_E_NOENT;
+    int id = fs_open_entry(path, cwd, (flags & O_CREAT) != 0, (flags & O_TRUNC) && acc != O_RDONLY);
+    if (id < 0) {
+        *err = id;
         return 0;
     }
     struct ofile* f = (struct ofile*)kmalloc(sizeof(struct ofile));
     if (!f) {
+        fs_close_entry(id);
         *err = FS_E_NOMEM;
         return 0;
     }
     f->refs = 1;
-    f->cwd = cwd;
-    int n = 0;
-    for (; path[n] && n < 63; n++)
-        f->path[n] = path[n];
-    f->path[n] = 0;
-    f->buf = 0;
-    f->size = f->cap = f->pos = 0;
+    f->id = id;
+    f->pos = 0;
     f->writable = acc != O_RDONLY;
-    f->dirty = 0;
-    if (exists && !(flags & O_TRUNC)) {
-        u8* data = (u8*)fs_read(path, cwd, &size);
-        if (!data) {
-            kfree(f);
-            *err = FS_E_IO;
-            return 0;
-        }
-        f->buf = data;
-        f->size = f->cap = size;
-    } else if (f->writable) {
-        f->dirty = 1;                   // новый/обрезанный файл появится при закрытии
-    }
-    if (flags & O_APPEND)
-        f->pos = f->size;
+    f->append = (flags & O_APPEND) != 0;
     return f;
 }
 
 static int file_release(struct ofile* f) {
     if (--f->refs > 0)
         return 0;
-    int rc = 0;
-    if (f->dirty)
-        rc = fs_store(f->path, f->cwd, f->buf, f->size);
-    if (f->buf)
-        kfree(f->buf);
+    fs_close_entry(f->id);              // и сброс кэша на диск
     kfree(f);
-    return rc;
+    return 0;
 }
 
 // --- каналы ---
@@ -231,12 +175,10 @@ long fd_read(int slot, int fd, u8* dst, u64 len) {
     int t = fd_type(slot, fd);
     if (t == FD_FILE) {
         struct ofile* f = (struct ofile*)fds[slot][fd].obj;
-        u64 left = f->size - f->pos;
-        if (len > left)
-            len = left;
-        copy(dst, f->buf + f->pos, len);
-        f->pos += (u32)len;
-        return (long)len;
+        long n = fs_pread(f->id, f->pos, dst, (u32)len);
+        if (n > 0)
+            f->pos += (u32)n;
+        return n;
     }
     if (t == FD_CON_IN)
         return tty_read(tty_console(), task_current_pid(), dst, (u32)len);
@@ -267,14 +209,13 @@ long fd_write(int slot, int fd, const u8* src, u64 len) {
         struct ofile* f = (struct ofile*)fds[slot][fd].obj;
         if (!f->writable)
             return -1;
-        if ((u64)f->pos + len > FS_MAX_SIZE || grow(f, f->pos + (u32)len) != 0)
-            return -1;
-        copy(f->buf + f->pos, src, len);
-        f->pos += (u32)len;
-        if (f->pos > f->size)
-            f->size = f->pos;
-        f->dirty = 1;
-        return (long)len;
+        if (f->append)
+            f->pos = fs_entry_size(f->id);
+        long n = fs_pwrite(f->id, f->pos, src, (u32)len);
+        if (n < 0)
+            return -1;                  // диск полон или файл слишком велик
+        f->pos += (u32)n;
+        return n;
     }
     if (t == FD_PTY_S)
         return pty_slave_write((struct tty*)fds[slot][fd].obj, src, (u32)len);
