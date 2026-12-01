@@ -144,7 +144,7 @@ static void draw_desktop(void) {
     gfx_fill(0, TOPBAR_H - 1, GFX_W, 1, RGB(70, 80, 100));
     gfx_text(10, 4, "BpOS", RGB(120, 220, 120), GFX_TRANSPARENT);
     gfx_text(11, 4, "BpOS", RGB(120, 220, 120), GFX_TRANSPARENT);    // «жирный»
-    gfx_text(54, 4, "v3.0 graphical shell", RGB(170, 175, 190), GFX_TRANSPARENT);
+    gfx_text(54, 4, "v3.1 graphical shell", RGB(170, 175, 190), GFX_TRANSPARENT);
 
     char clock[20];                     // реальное время (RTC): "YYYY-MM-DD HH:MM:SS"
     format_time(time_now(), clock);

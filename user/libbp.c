@@ -152,6 +152,30 @@ int ping(u32 ip, u32 seq, u32* rtt_us) {
     return (int)syscall3(SYS_PING, ip, seq, (u64)rtt_us);
 }
 
+int listen(int fd, u32 port) {
+    return (int)syscall3(SYS_LISTEN, (u64)fd, port, 0);
+}
+
+int accept(int fd, u32* ip, u32* port) {
+    u32 src[2] = { 0, 0 };
+    int r = (int)syscall3(SYS_ACCEPT, (u64)fd, (u64)src, 0);
+    if (ip) *ip = src[0];
+    if (port) *port = src[1];
+    return r;
+}
+
+int spawn(const char* path, char** argv, const int fds[3]) {
+    return (int)syscall3(SYS_SPAWN, (u64)path, (u64)argv, (u64)fds);
+}
+
+int wait(int pid, int* status, int flags) {
+    return (int)syscall3(SYS_WAIT, (u64)pid, (u64)status, (u64)flags);
+}
+
+int kill(int pid) {
+    return (int)syscall3(SYS_KILL, (u64)pid, 0, 0);
+}
+
 int netinfo(net_info* info) {
     return (int)syscall3(SYS_NETINFO, (u64)info, 0, 0);
 }
@@ -241,6 +265,7 @@ const char* strerror(int err) {
     case -24: return "network is down";
     case -25: return "out of memory";
     case -26: return "invalid argument";
+    case -27: return "port already in use";
     default:  return "error";
     }
 }
@@ -433,18 +458,28 @@ void print_num(u64 v) {
     printf("%u", (unsigned)v);
 }
 
-// printf пишет через буфер, чтобы не дёргать ядро на каждый символ
+// printf пишет через буфер, чтобы не дёргать ядро на каждый символ;
+// snprintf — в строку (str_dst), fdprintf — в любой дескриптор
 static char outbuf[256];
 static int outlen = 0;
+static int out_fd = STDOUT;
+static char* str_dst = 0;
+static u64 str_cap = 0, str_len = 0;
 
 static void out_flush(void) {
     if (outlen) {
-        write(STDOUT, outbuf, (u64)outlen);
+        write(out_fd, outbuf, (u64)outlen);
         outlen = 0;
     }
 }
 
 static void out_char(char c) {
+    if (str_dst) {
+        if (str_len + 1 < str_cap)
+            str_dst[str_len] = c;
+        str_len++;
+        return;
+    }
     if (outlen == (int)sizeof(outbuf))
         out_flush();
     outbuf[outlen++] = c;
@@ -461,9 +496,45 @@ static void out_padded(const char* s, int len, int width, int left, char pad) {
             out_char(' ');
 }
 
+static void vfmt(const char* fmt, va_list ap);
+
 int printf(const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
+    out_fd = STDOUT;
+    vfmt(fmt, ap);
+    va_end(ap);
+    out_flush();
+    return 0;
+}
+
+int fdprintf(int fd, const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    out_flush();
+    out_fd = fd;
+    vfmt(fmt, ap);
+    va_end(ap);
+    out_flush();
+    out_fd = STDOUT;
+    return 0;
+}
+
+int snprintf(char* buf, u64 size, const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    str_dst = buf;
+    str_cap = size;
+    str_len = 0;
+    vfmt(fmt, ap);
+    va_end(ap);
+    if (size)
+        buf[str_len < size ? str_len : size - 1] = 0;
+    str_dst = 0;
+    return (int)str_len;
+}
+
+static void vfmt(const char* fmt, va_list ap) {
     for (; *fmt; fmt++) {
         if (*fmt != '%') {
             out_char(*fmt);
@@ -535,9 +606,6 @@ int printf(const char* fmt, ...) {
             out_char(*fmt);
         }
     }
-    va_end(ap);
-    out_flush();
-    return 0;
 }
 
 // --- ввод ---

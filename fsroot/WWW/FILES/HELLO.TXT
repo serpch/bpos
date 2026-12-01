@@ -1,0 +1,2 @@
+Hello from the BpOS web server!
+This plain text file lives at /WWW/FILES/HELLO.TXT.

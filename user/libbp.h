@@ -42,6 +42,11 @@ typedef unsigned char      u8;
 #define SYS_RESOLVE 32
 #define SYS_PING    33
 #define SYS_NETINFO 34
+#define SYS_SPAWN   35
+#define SYS_WAIT    36
+#define SYS_KILL    37
+#define SYS_LISTEN  38
+#define SYS_ACCEPT  39
 
 #define STDIN  0
 #define STDOUT 1
@@ -114,7 +119,19 @@ int   resolve(const char* name, u32* ip);   // DNS (или "10.0.2.2"); 0 / <0
 int   ping(u32 ip, u32 seq, u32* rtt_us);   // 0 — ответ, <0 — таймаут (1 с)
 int   netinfo(net_info* info);
 int   ip_parse(const char* s, u32* ip);
-void  ip_format(u32 ip, char out[16]);                                // 1 — консоль (клавиатура/экран), 0 — файл или канал
+void  ip_format(u32 ip, char out[16]);
+#define NET_E_INUSE (-27)
+int   listen(int fd, u32 port);         // TCP-сокет -> LISTEN; 0 / <0
+int   accept(int fd, u32* ip, u32* port);   // ждёт соединения -> новый fd;
+                                        // accept(fd | READ_NONBLOCK, ...) — EAGAIN_, если нет
+
+// --- процессы ---
+// spawn: argv с нулём в конце; fds[3] — какие дескрипторы стать 0/1/2 ребёнка
+// (-1 или fds = 0 — свои 0/1/2); каталог — текущий
+#define WNOHANG 1
+int   spawn(const char* path, char** argv, const int fds[3]);   // pid или <0
+int   wait(int pid, int* status, int flags);    // 0, EAGAIN_ (WNOHANG, жив), <0 — не ребёнок
+int   kill(int pid);
 int   pipe(int fds[2]);
 int   dup2(int oldfd, int newfd);
 int   chdir(const char* path);
@@ -146,6 +163,8 @@ void* realloc(void* p, u64 n);
 void  print(const char* s);
 void  print_num(u64 n);
 int   printf(const char* fmt, ...);       // %s %d %u %x %c %%, ширина: %5d %-8s %08x
+int   fdprintf(int fd, const char* fmt, ...);
+int   snprintf(char* buf, u64 size, const char* fmt, ...);   // длина без обрезки
 
 // --- ввод ---
 int   getkey(void);                       // ждать клавишу (коды из keys.h), -1 — EOF

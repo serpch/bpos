@@ -16,6 +16,7 @@
 #define NET_E_DOWN      (-24)           // нет сетевой карты или адреса
 #define NET_E_NOMEM     (-25)
 #define NET_E_INVAL     (-26)
+#define NET_E_INUSE     (-27)           // порт уже слушают
 
 #define IP(a, b, c, d) (((u32)(a) << 24) | ((u32)(b) << 16) | ((u32)(c) << 8) | (u32)(d))
 
@@ -71,6 +72,7 @@ void arp_tick(void);
 // ip.c
 int  ip_send(u32 dst, u8 proto, const void* payload, u32 len);   // 0, NET_WOULD_BLOCK (ждёт ARP) или <0
 void ip_input(const u8* p, u32 len);
+int  ip_loop_poll(void);                // разобрать пакеты самому себе; сколько было
 void ip_flush_pending(u32 ip);          // ARP ответил — отправить отложенные пакеты
 void ip_tick(void);
 u32  ip_route(u32 dst);                 // адрес следующего узла (dst или шлюз)
@@ -84,7 +86,8 @@ void icmp_calibrate(void);              // частота TSC по PIT (толь
 void udp_input(u32 src, const u8* p, u32 len);
 int  udp_send(u16 sport, u32 dst, u16 dport, const void* data, u32 len);
 void* udp_open(u16 port);               // сокет (порт 0 — эфемерный) или 0
-void udp_close(void* s);
+void udp_close(void* s);                // по последней ссылке
+void udp_hold(void* s);                 // ещё одна ссылка (dup2, spawn)
 int  udp_recv(void* s, void* buf, u32 len, u32* src_ip, u16* src_port);   // WOULD_BLOCK, если пусто
 int  udp_sendto(void* s, const void* data, u32 len, u32 ip, u16 port);
 void udp_set_peer(void* s, u32 ip, u16 port);
@@ -106,6 +109,9 @@ void* tcp_create(void);
 int   tcp_connect(void* c, u32 ip, u16 port);   // 0 — установлено, WOULD_BLOCK, <0
 int   tcp_send(void* c, const void* data, u32 len);
 int   tcp_recv(void* c, void* buf, u32 len);    // >0, 0 — конец, WOULD_BLOCK, <0
-void  tcp_close(void* c);               // дескриптор закрыт: FIN после отправки данных
+void  tcp_close(void* c);               // последний дескриптор закрыт: FIN после отправки данных
+void  tcp_hold(void* c);                // ещё одна ссылка (dup2, spawn)
+int   tcp_listen(void* c, u16 port);    // 0 или NET_E_INUSE / NET_E_INVAL
+void* tcp_accept(void* l, u32* ip, u16* port, int* err);   // соединение или 0 (ждать / *err)
 
 #endif

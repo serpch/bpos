@@ -42,6 +42,8 @@ struct task {
     int  reported;          // сообщение о гибели уже напечатано
     u64  brk_base, brk;     // куча процесса: [brk_base, brk), растёт через sbrk
     int  cwd;               // текущий каталог (индекс записи BFS2, FS_ROOT — корень)
+    int  parent;            // pid создателя: 0 — шелл ядра, иначе процесс (spawn)
+    int  released;          // зомби: память и дескрипторы уже освобождены, ждёт wait
 };
 
 static struct task tasks[MAX_TASKS];
@@ -96,6 +98,8 @@ int task_spawn_user(const char* name, u64 cr3, u64 entry, u64 user_rsp,
     t->reported = 0;
     t->brk_base = t->brk = brk;
     t->cwd = -1;                        // FS_ROOT; шелл задаёт свой через task_set_cwd
+    t->parent = tasks[cur].pid;         // шелл (0) или процесс, вызвавший spawn
+    t->released = 0;
     fd_init_task(slot);                 // 0/1/2 — консоль; шелл может подменить
 
     // начальный кадр: iretq из него прыгнет в entry в ring 3
@@ -230,6 +234,7 @@ u64 task_exit(struct frame* f, int code) {
         return (u64)(uptr)f;
     tasks[cur].exit_code = code;
     tasks[cur].state = T_ZOMBIE;        // стек и память освободит task_reap()
+    task_wake_input();                  // родитель может ждать в wait
     return schedule(f);
 }
 
@@ -262,6 +267,7 @@ u64 task_fault(struct frame* f, const char* what, u64 addr) {
     t->exit_code = -1;
     t->reported = 1;
     t->state = T_ZOMBIE;
+    task_wake_input();
     return schedule(f);
 }
 
@@ -283,43 +289,85 @@ void task_idle(void) {
     cpu_idle();
 }
 
+// жив ли процесс-родитель (не шелл ядра)
+static int parent_alive(int pid) {
+    if (pid == 0)
+        return 0;
+    for (int i = 1; i < MAX_TASKS; i++)
+        if (tasks[i].pid == pid && tasks[i].state != T_FREE && tasks[i].state != T_ZOMBIE)
+            return 1;
+    return 0;
+}
+
+// освободить всё, кроме записи в таблице (код выхода ждёт wait родителя)
+static void task_release(int i) {
+    struct task* t = &tasks[i];
+    if (t->released)
+        return;
+    fd_close_all(i);                    // каналы закрываются, изменённые файлы сохраняются
+    appwin_destroy_all(i);              // окна процесса исчезают с экрана
+    vmm_destroy(t->cr3);
+    kfree(t->kstack);
+    t->kstack = 0;
+    t->cr3 = 0;
+    t->released = 1;
+}
+
 void task_reap(void) {
     for (int i = 1; i < MAX_TASKS; i++) {
         struct task* t = &tasks[i];
         if (t->state != T_ZOMBIE)
             continue;
-        int fg = shell_is_foreground(t->pid);
-        // процесс переднего плана, завершившийся штатно или по Ctrl+C, — без сообщения
-        if (fg && (t->exit_code == 0 || t->exit_code == -9))
-            t->reported = 1;
-        if (!t->reported) {
-            console_newline_if_needed();
-            vga_print("[pid ", MSG);
-            vga_print_dec((u32)t->pid, MSG);
-            vga_print(" ", MSG);
-            vga_print(t->name, MSG);
-            vga_print(" exited, code ", MSG);
-            if (t->exit_code < 0) {
-                vga_put_char('-', MSG);
-                vga_print_dec((u32)-t->exit_code, MSG);
-            } else {
-                vga_print_dec((u32)t->exit_code, MSG);
+        if (!t->released) {
+            int fg = shell_is_foreground(t->pid);
+            // процесс переднего плана, завершившийся штатно или по Ctrl+C, — без сообщения;
+            // о детях процессов (spawn) сообщает их родитель, а не консоль
+            if ((fg && (t->exit_code == 0 || t->exit_code == -9)) || t->parent)
+                t->reported = 1;
+            if (!t->reported) {
+                console_newline_if_needed();
+                vga_print("[pid ", MSG);
+                vga_print_dec((u32)t->pid, MSG);
+                vga_print(" ", MSG);
+                vga_print(t->name, MSG);
+                vga_print(" exited, code ", MSG);
+                if (t->exit_code < 0) {
+                    vga_put_char('-', MSG);
+                    vga_print_dec((u32)-t->exit_code, MSG);
+                } else {
+                    vga_print_dec((u32)t->exit_code, MSG);
+                }
+                vga_print("]\n", MSG);
+                shell_output_interrupted();
             }
-            vga_print("]\n", MSG);
-            shell_output_interrupted();
+            if (t->exit_code != -1)     // -1 (исключение) уже записан в task_fault
+                klog("proc: pid %d %s exited, code %d", t->pid, t->name, t->exit_code);
+            task_release(i);
+            if (fg)
+                shell_foreground_exited(t->pid);
         }
-        if (t->exit_code != -1)         // -1 (исключение) уже записан в task_fault
-            klog("proc: pid %d %s exited, code %d", t->pid, t->name, t->exit_code);
-        fd_close_all(i);                // каналы закрываются, изменённые файлы сохраняются
-        appwin_destroy_all(i);          // окна процесса исчезают с экрана
-        if (fg)
-            shell_foreground_exited(t->pid);
-        vmm_destroy(t->cr3);
-        kfree(t->kstack);
-        t->kstack = 0;
-        t->cr3 = 0;
-        t->state = T_FREE;
+        if (!parent_alive(t->parent))   // код выхода никому не нужен
+            t->state = T_FREE;
     }
+}
+
+// wait(pid): 0 — завершён (*code), 1 — ещё работает, -1 — не наш ребёнок
+int task_wait_child(int pid, int* code) {
+    int me = tasks[cur].pid;
+    for (int i = 1; i < MAX_TASKS; i++) {
+        struct task* t = &tasks[i];
+        if (t->state == T_FREE || t->pid != pid || t->parent != me)
+            continue;
+        if (t->state != T_ZOMBIE)
+            return 1;
+        if (!t->released && t->exit_code != -1)
+            klog("proc: pid %d %s exited, code %d", t->pid, t->name, t->exit_code);
+        task_release(i);
+        *code = t->exit_code;
+        t->state = T_FREE;
+        return 0;
+    }
+    return -1;
 }
 
 int task_kill(int pid) {
@@ -332,6 +380,7 @@ int task_kill(int pid) {
             t->exit_code = -9;
             t->reported = 0;
             t->state = T_ZOMBIE;
+            task_wake_input();
             return 0;
         }
     }

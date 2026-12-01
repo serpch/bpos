@@ -44,15 +44,20 @@ done
     -o build/kernel.elf
 "$ZIG" objcopy -O binary build/kernel.elf build/kernel.bin
 
-# ядро — ровно 254 сектора (загрузчик читает LBA 1..254 двумя вызовами INT 13h AH=42h)
-KERNEL_MAX=130048
+# ядро: LBA 1..1023 (до 511 КБ на диске); в памяти образ + .bss должны кончиться до 0x80000
+# (стек ядра — 0x90000), это проверяет ASSERT в kernel/link.ld
+KERNEL_MAX=$((1023 * 512))
 KSIZE=$(stat -c%s build/kernel.bin)
-echo "kernel: $KSIZE / $KERNEL_MAX bytes"
+KSECT=$(( (KSIZE + 511) / 512 ))
+echo "kernel: $KSIZE bytes ($KSECT sectors, disk area $KERNEL_MAX bytes)"
 if [ "$KSIZE" -gt "$KERNEL_MAX" ]; then
-    echo "kernel too big: $KSIZE > $KERNEL_MAX bytes (254 sectors)" >&2
+    echo "kernel too big: $KSIZE > $KERNEL_MAX bytes (1023 sectors)" >&2
     exit 1
 fi
-truncate -s $KERNEL_MAX build/kernel.bin
+truncate -s $((KSECT * 512)) build/kernel.bin
+# число секторов ядра -> слово по смещению 508 бутсектора (его читает загрузчик)
+printf "$(printf '\\%03o\\%03o' $((KSECT & 255)) $((KSECT >> 8)))" | \
+    dd of=build/boot.bin bs=1 seek=508 conv=notrunc status=none
 
 # --- программы пользователя: user/*.c (кроме библиотек libbp.c, gui.c) -> build/user/NAME.ELF ---
 USERFLAGS="-target x86_64-freestanding-none -ffreestanding -fno-stack-protector -fno-builtin -fno-pic -mno-sse -mno-sse2 -mno-mmx -O2"
@@ -85,9 +90,9 @@ cp build/user/*.ELF build/fsroot/BIN/           # программы — в /BIN
 export MSYS2_ARG_CONV_EXCL='*'
 wsl -e python3 tools/mkfs.py build/fsroot build/fs.bin
 
-# --- образ: boot (LBA0) + kernel (LBA1..254) + FS с LBA256 ---
+# --- образ: boot (LBA0) + kernel (LBA1..) + FS с LBA1024 ---
 cat build/boot.bin build/kernel.bin > build/bpos.img
-truncate -s 131072 build/bpos.img       # 256 секторов * 512
+truncate -s $((1024 * 512)) build/bpos.img      # 1024 сектора
 cat build/fs.bin >> build/bpos.img
 
 echo "OK: build/bpos.img ($(stat -c%s build/bpos.img 2>/dev/null || stat -f%z build/bpos.img) bytes)"

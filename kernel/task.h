@@ -34,6 +34,7 @@ void cpu_idle(void);                    // hlt с разрешённым выт�
 void task_idle(void);                   // уступить CPU процессам или cpu_idle()
 void task_reap(void);                   // убрать завершившиеся процессы
 int  task_kill(int pid);                // 0 — убит, -1 — нет такого, -2 — pid 0
+int  task_wait_child(int pid, int* code);   // 0 — завершён, 1 — работает, -1 — не ребёнок
 void task_ps(void);
 int  task_current_pid(void);
 

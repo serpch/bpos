@@ -1,6 +1,7 @@
 // nc ХОСТ ПОРТ — простой TCP-клиент: строки с клавиатуры (или stdin из
 // канала) уходят в сокет с "\r\n", ответ сервера печатается. Ctrl+D —
 // больше нечего отправлять: дочитать ответ до закрытия соединения.
+// nc -l ПОРТ — то же, но ждать одно входящее соединение (сервер).
 #include "libbp.h"
 
 static int fd;
@@ -28,25 +29,44 @@ static int drain(int wait_ticks) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 3) {
-        print("usage: nc <host> <port>\n");
+    u32 ip;
+    char addr[16];
+    int rc;
+    if (argc == 3 && strcmp(argv[1], "-l") == 0) {
+        // nc -l ПОРТ: дождаться одного входящего соединения
+        int ls = socket(SOCK_TCP);
+        rc = ls < 0 ? ls : listen(ls, (u32)atoi(argv[2]));
+        if (rc < 0) {
+            printf("nc: listen: %s\n", strerror(rc));
+            return 1;
+        }
+        fdprintf(STDERR, "listening on port %s...\n", argv[2]);
+        u32 rport;
+        fd = accept(ls, &ip, &rport);
+        close(ls);
+        if (fd < 0) {
+            printf("nc: accept: %s\n", strerror(fd));
+            return 1;
+        }
+        ip_format(ip, addr);
+        fdprintf(STDERR, "connection from %s:%u (Ctrl+D - stop sending)\n", addr, rport);
+    } else if (argc == 3) {
+        rc = resolve(argv[1], &ip);
+        if (rc < 0) {
+            printf("nc: %s: %s\n", argv[1], strerror(rc));
+            return 1;
+        }
+        fd = socket(SOCK_TCP);
+        rc = connect(fd, ip, (u32)atoi(argv[2]));
+        if (rc < 0) {
+            printf("nc: connect: %s\n", strerror(rc));
+            return 1;
+        }
+        write(STDERR, "connected (Ctrl+D - stop sending)\n", 34);
+    } else {
+        print("usage: nc <host> <port>  |  nc -l <port>\n");
         return 2;
     }
-    u32 ip;
-    int rc = resolve(argv[1], &ip);
-    if (rc < 0) {
-        printf("nc: %s: %s\n", argv[1], strerror(rc));
-        return 1;
-    }
-    fd = socket(SOCK_TCP);
-    rc = connect(fd, ip, (u32)atoi(argv[2]));
-    if (rc < 0) {
-        printf("nc: connect: %s\n", strerror(rc));
-        return 1;
-    }
-    char addr[16];
-    ip_format(ip, addr);
-    write(STDERR, "connected (Ctrl+D - stop sending)\n", 34);
     char line[256];
     long n;
     reader r;

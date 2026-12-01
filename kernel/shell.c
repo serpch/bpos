@@ -390,6 +390,7 @@ static void cmd_help(void) {
     vga_print("programs: ", a);
     vga_print("any name from /BIN (ls -l, cat, wc, grep, head, tail, sort, more,\n", h);
     vga_print("          cp, mv, rm, mkdir, echo, play, ping, nslookup, wget, nc,\n", h);
+    vga_print("          httpd, telnetd,\n", h);
     vga_print("          edit, snake, clock, paint, life, calc)\n", h);
     vga_print("syntax:   ", a);
     vga_print("cmd args | cmd > FILE  >> FILE  < FILE  &   \"quoted words\"\n", h);
@@ -560,10 +561,11 @@ static int run_builtin(int argc, char** argv) {
             vga_print("usage: crashtest df|pf   (DANGER: halts the system)\n", a);
         }
     } else if (str_eq(c, "version")) {
-        vga_print("BpOS v3.0 - networking\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
+        vga_print("BpOS v3.1 - servers\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
         vga_print("kernel: x86_64, ring 0/3, scheduler, int 0x80, ELF, pipes, BFS3, BGA,\n", a);
         vga_print("        RTC, PC speaker, COM1 log, IST for #DF,\n", a);
-        vga_print("        e1000, ARP, IPv4, ICMP, UDP, DHCP, DNS, TCP\n", a);
+        vga_print("        e1000 (IRQ), ARP, IPv4, ICMP, UDP, DHCP, DNS, loopback,\n", a);
+        vga_print("        TCP client + server (listen/accept), spawn/wait/kill\n", a);
     } else if (str_eq(c, "reboot")) {
         vga_print("rebooting...\n", ATTR_ERR);
         outb(0x64, 0xFE);                       // импульс на контроллере клавиатуры

@@ -78,6 +78,10 @@ global %1
 STUB_NOERR irq0_stub, 32        ; таймер PIT
 STUB_NOERR irq1_stub, 33        ; клавиатура
 STUB_NOERR irq12_stub, 44       ; мышь PS/2
+STUB_NOERR irq5_stub, 37        ; IRQ 5, 9, 10, 11 — линии PCI (сетевая карта)
+STUB_NOERR irq9_stub, 41
+STUB_NOERR irq10_stub, 42
+STUB_NOERR irq11_stub, 43
 STUB_NOERR syscall_stub, 0x80   ; системный вызов
 
 STUB_NOERR isr0, 0      ; #DE  деление на ноль

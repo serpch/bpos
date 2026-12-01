@@ -127,12 +127,13 @@ void dns_input(const u8* p, u32 len) {
 }
 
 int dns_resolve(int slot, const char* name, u32* ip) {
-    if (ip_parse(name, ip) == 0)
-        return 0;                       // уже адрес
-    if (name_eq(name, "localhost")) {
-        *ip = IP(127, 0, 0, 1);
+    // localhost и 127.x.x.x — свой же адрес: пакеты пойдут по петле (ip.c)
+    if (name_eq(name, "localhost") || (ip_parse(name, ip) == 0 && (*ip >> 24) == 127)) {
+        *ip = netcfg.configured ? netcfg.ip : IP(127, 0, 0, 1);
         return 0;
     }
+    if (ip_parse(name, ip) == 0)
+        return 0;                       // уже адрес
     for (int i = 0; i < CACHE; i++)
         if (cache[i].name[0] && name_eq(cache[i].name, name) && (int)(cache[i].expires - pit_ticks()) > 0) {
             *ip = cache[i].ip;

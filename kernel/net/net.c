@@ -80,6 +80,7 @@ void net_poll(void) {
         return;
     icmp_calibrate();                   // один раз, нужны идущие тики (IF=1)
     int got = e1000_receive(eth_input);
+    got += ip_loop_poll();
     u32 now = pit_ticks();
     int ticked = 0;
     if (now - last_tick >= 10) {

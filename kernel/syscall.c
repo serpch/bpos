@@ -14,6 +14,8 @@
 //  28 socket(type)  29 connect(fd, ip, port)  30 sendto(fd, buf, len, ip, port)
 //  31 recvfrom(fd, buf, len, src*)  32 resolve(name, ip*)  33 ping(ip, seq, rtt*)
 //  34 netinfo(info*); 4-й и 5-й аргументы — в r10 и r8
+//  35 spawn(path, argv, fds[3]) -> pid   36 wait(pid, status*, flags)
+//  37 kill(pid)  38 listen(fd, port)  39 accept(fd, src*) -> fd
 // Пути — относительно текущего каталога процесса (task_cwd).
 // read/write на канале при пустом/полном буфере усыпляют процесс.
 // read(0 | READ_NONBLOCK, ...) не ждёт: 0, если клавиш нет.
@@ -43,7 +45,13 @@ enum {
     SYS_PIPE, SYS_DUP2, SYS_CHDIR, SYS_GETCWD, SYS_MKDIR, SYS_RMDIR, SYS_RENAME, SYS_STAT,
     SYS_ISATTY, SYS_TIME, SYS_BEEP, SYS_KLOG,
     SYS_SOCKET, SYS_CONNECT, SYS_SENDTO, SYS_RECVFROM, SYS_RESOLVE, SYS_PING, SYS_NETINFO,
+    SYS_SPAWN, SYS_WAIT, SYS_KILL, SYS_LISTEN, SYS_ACCEPT,
 };
+
+int proc_spawn(const char* path, int cwd, int argc, char** argv);   // elf.c
+
+#define SPAWN_ARGS 8
+#define WNOHANG    1
 
 #define IO_MAX        (64 * 1024)       // за один read/write
 #define READ_NONBLOCK 0x100
@@ -352,6 +360,95 @@ u64 syscall_dispatch(struct frame* f) {
             return task_wait_input(f);
         if (r == 0)
             *(u32*)(uptr)f->rdx = rtt;
+        break;
+    }
+
+    case SYS_SPAWN: {
+        // spawn(path, argv (с нулём в конце), fds[3] или 0): 0..2 ребёнка — копии
+        // дескрипторов fds[i] вызывающего (-1 — его же 0/1/2); каталог — текущий
+        static char sbuf[PATH_MAX + 512];
+        char* kargv[SPAWN_ARGS + 1];
+        if (copy_user_str(sbuf, f->rdi, PATH_MAX) <= 0)
+            break;
+        int used = PATH_MAX, argc = 0, bad = 0;
+        while (f->rsi) {
+            u64 pa = f->rsi + (u64)argc * 8;
+            if (!user_ok(pa, 8)) { bad = 1; break; }
+            u64 sp = *(const u64*)(uptr)pa;
+            if (!sp)
+                break;
+            if (argc == SPAWN_ARGS) { bad = 1; break; }
+            int n = copy_user_str(sbuf + used, sp, (int)sizeof(sbuf) - used);
+            if (n < 0) { bad = 1; break; }
+            kargv[argc++] = sbuf + used;
+            used += n + 1;
+        }
+        int fdv[3] = { -1, -1, -1 };
+        if (f->rdx) {
+            if (!user_ok(f->rdx, 12))
+                bad = 1;
+            else
+                for (int i = 0; i < 3; i++)
+                    fdv[i] = ((const int*)(uptr)f->rdx)[i];
+        }
+        if (bad)
+            break;
+        if (!argc)                      // argv[0] по умолчанию — путь
+            kargv[argc++] = sbuf;
+        kargv[argc] = 0;
+        r = proc_spawn(sbuf, task_cwd(), argc, kargv);
+        if (r < 0)
+            break;
+        int cs = task_slot_of_pid((int)r);
+        for (int i = 0; i < 3; i++)
+            fd_copy(slot, fdv[i] >= 0 ? fdv[i] : i, cs, i);
+        break;
+    }
+
+    case SYS_WAIT: {
+        // wait(pid, status*, flags): 0 и код выхода в *status; WNOHANG — EAGAIN, если жив
+        if (f->rsi && !user_ok(f->rsi, 4))
+            break;
+        int code = 0;
+        int w = task_wait_child((int)f->rdi, &code);
+        if (w == 1) {
+            if (f->rdx & WNOHANG) {
+                r = FD_WOULD_BLOCK;
+                break;
+            }
+            return task_wait_input(f);
+        }
+        if (w == 0 && f->rsi)
+            *(int*)(uptr)f->rsi = code;
+        r = w;
+        break;
+    }
+
+    case SYS_KILL:
+        if ((int)f->rdi == task_current_pid())
+            return task_exit(f, -9);
+        r = task_kill((int)f->rdi);
+        break;
+
+    case SYS_LISTEN: {
+        void* t = fd_object(slot, (int)f->rdi, FD_TCP);
+        r = t ? tcp_listen(t, (u16)f->rsi) : NET_E_INVAL;
+        break;
+    }
+
+    case SYS_ACCEPT: {
+        // accept(fd [| READ_NONBLOCK], src* = {u32 ip; u32 port}) -> новый fd; ждёт соединения
+        if (f->rsi && !user_ok(f->rsi, 8))
+            break;
+        u32 ip = 0;
+        u16 port = 0;
+        r = fd_accept(slot, (int)(f->rdi & 0xFF), &ip, &port);
+        if (r == FD_WOULD_BLOCK && !(f->rdi & READ_NONBLOCK))
+            return task_wait_input(f);
+        if (r >= 0 && f->rsi) {
+            ((u32*)(uptr)f->rsi)[0] = ip;
+            ((u32*)(uptr)f->rsi)[1] = port;
+        }
         break;
     }
 

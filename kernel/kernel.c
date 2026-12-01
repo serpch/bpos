@@ -34,10 +34,10 @@ static void ok(void) {
 void kmain(void) {
     serial_init();                      // журнал в COM1 — с первой строки
     vga_clear(vga_attr(VGA_LIGHT_GRAY, VGA_BLACK));
-    klog("BpOS v3.0 starting, serial log %s", serial_present() ? "on COM1" : "off");
+    klog("BpOS v3.1 starting, serial log %s", serial_present() ? "on COM1" : "off");
 
     vga_print("========================================\n", vga_attr(VGA_DARK_GRAY, VGA_BLACK));
-    vga_print(" BpOS v3.0 - networking\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
+    vga_print(" BpOS v3.1 - servers\n", vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
     vga_print("========================================\n\n", vga_attr(VGA_DARK_GRAY, VGA_BLACK));
 
     step("GDT with ring 3 segments + TSS... ");
@@ -80,7 +80,7 @@ void kmain(void) {
     task_init();
     ok();
 
-    step("Mounting BFS3 (LBA 256)... ");
+    step("Mounting BFS3 (LBA 1024)... ");
     int fsrc = fs_init();
     if (fsrc == 0) {
         ok();

@@ -1,9 +1,9 @@
 // ============================================
 // BpOS — файловая система BFS3 (BpFS: каталоги + время изменения), read-write
 // Раскладка в образе (bpos.img):
-//   LBA 256: суперблок [magic "BFS3", num_slots u32, total_sectors u32]
-//   LBA 257..280: таблица записей, 256 записей по 48 байт
-//   LBA 281+: данные файлов, по секторам выровнены
+//   LBA 1024: суперблок [magic "BFS3", num_slots u32, total_sectors u32]
+//   LBA 1025..1048: таблица записей, 256 записей по 48 байт
+//   LBA 1049+: данные файлов, по секторам выровнены
 // Запись — файл или каталог: имя (до 27 символов), mtime (Unix), lba/size данных,
 // parent (индекс записи каталога, FS_ROOT_ID — корень), flags (бит 0 —
 // каталог). Каталоги данных не имеют: дерево задают поля parent.
@@ -22,7 +22,7 @@
 #include "fs.h"
 #include "rtc.h"
 
-#define FS_SUPER_LBA   256
+#define FS_SUPER_LBA   1024            // LBA 1..1023 — место под ядро
 #define FS_DIR_LBA     (FS_SUPER_LBA + 1)
 #define FS_DIR_SECTORS 24
 #define FS_DATA_LBA    (FS_DIR_LBA + FS_DIR_SECTORS)

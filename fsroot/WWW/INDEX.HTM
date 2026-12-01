@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BpOS</title>
+<link rel="stylesheet" href="/STYLE.CSS">
+</head>
+<body>
+<main>
+<h1>Привет из BpOS!</h1>
+<p class="lead">Эту страницу отдаёт <code>httpd</code> — программа, которая работает
+внутри учебной операционной системы BpOS. Файл лежит на её диске:
+<code>/WWW/INDEX.HTM</code>.</p>
+
+<h2>Как запрос дошёл досюда</h2>
+<ol>
+<li>Браузер подключился к <code>localhost:8080</code>, QEMU переслал соединение
+гостю на порт 80 (<code>hostfwd</code>).</li>
+<li>Сетевая карта e1000 положила кадры в кольцо приёма, прерывание разбудило ядро.</li>
+<li>Стек BpOS разобрал Ethernet → IPv4 → TCP, соединение прошло SYN → SYN+ACK → ACK
+и встало в очередь <code>accept</code>.</li>
+<li><code>httpd</code> прочитал запрос из сокета (это обычный дескриптор), открыл файл
+в файловой системе BFS3 и записал его в сокет.</li>
+</ol>
+
+<h2>Что ещё посмотреть</h2>
+<ul>
+<li><a href="/status">/status</a> — живая страница: время, uptime, счётчики пакетов.</li>
+<li><a href="/FILES/">/FILES/</a> — список файлов каталога (его собирает httpd).</li>
+<li>Удалённый шелл: <code>telnet localhost 2323</code> (в BpOS запустите <code>telnetd &amp;</code>).</li>
+</ul>
+
+<footer>BpOS v3.1 · x86_64 · ring 3 · BFS3 · e1000 · TCP/IP</footer>
+</main>
+</body>
+</html>

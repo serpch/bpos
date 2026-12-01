@@ -8,7 +8,7 @@
 // конец канала. У задачи MAX_FD дескрипторов; по умолчанию 0 — ввод
 // консоли, 1 и 2 — вывод. Шелл подставляет на 0/1/2 файлы и каналы
 // (перенаправления и конвейеры).
-#define MAX_FD 8
+#define MAX_FD 16
 
 enum { FD_NONE = 0, FD_CON_IN, FD_CON_OUT, FD_FILE, FD_PIPE_R, FD_PIPE_W, FD_TCP, FD_UDP };
 
@@ -41,6 +41,8 @@ int  fd_close(int slot, int fd);            // 0 или FS_E_*
 int  fd_dup2(int slot, int oldfd, int newfd);
 int  fd_pipe(int slot, int fds[2]);
 int  fd_socket(int slot, int type);    // 1 — TCP, 2 — UDP; fd или <0
+int  fd_accept(int slot, int fd, u32* ip, u16* port);   // новый fd, FD_WOULD_BLOCK или <0
+int  fd_copy(int from_slot, int from_fd, int to_slot, int to_fd);  // дескриптор в другой процесс
 void* fd_object(int slot, int fd, int type);  // объект дескриптора нужного типа или 0
 void fd_close_all(int slot);                // при завершении процесса (изменённые файлы сохраняются)
 

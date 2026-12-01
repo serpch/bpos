@@ -155,12 +155,16 @@ static void ref_add(int type, void* obj) {
         ((struct pipe*)obj)->refs_r++;
     else if (type == FD_PIPE_W)
         ((struct pipe*)obj)->refs_w++;
+    else if (type == FD_TCP)
+        tcp_hold(obj);
+    else if (type == FD_UDP)
+        udp_hold(obj);
 }
 
 static int ref_drop(int type, void* obj) {
     if (type == FD_FILE)
         return file_release((struct ofile*)obj);
-    if (type == FD_TCP) {               // сокеты не разделяются (dup2 для них запрещён)
+    if (type == FD_TCP) {               // соединение закроется с последней ссылкой
         tcp_close(obj);
         return 0;
     }
@@ -293,7 +297,7 @@ int fd_dup2(int slot, int oldfd, int newfd) {
     if (oldfd < 0 || oldfd >= MAX_FD || newfd < 0 || newfd >= MAX_FD)
         return -1;
     struct fd_ref r = fds[slot][oldfd];
-    if (r.type == FD_NONE || r.type == FD_TCP || r.type == FD_UDP)
+    if (r.type == FD_NONE)
         return -1;
     if (oldfd == newfd)
         return newfd;
@@ -333,6 +337,33 @@ int fd_socket(int slot, int type) {
     fds[slot][fd].type = type == 1 ? FD_TCP : FD_UDP;
     fds[slot][fd].obj = s;
     return fd;
+}
+
+int fd_accept(int slot, int fd, u32* ip, u16* port) {
+    if (fd < 0 || fd >= MAX_FD || fds[slot][fd].type != FD_TCP)
+        return NET_E_INVAL;
+    int nfd = free_fd(slot);
+    if (nfd < 0)
+        return -1;
+    int err = 0;
+    void* c = tcp_accept(fds[slot][fd].obj, ip, port, &err);
+    if (!c)
+        return err ? err : FD_WOULD_BLOCK;
+    fds[slot][nfd].type = FD_TCP;
+    fds[slot][nfd].obj = c;
+    return nfd;
+}
+
+// поставить копию дескриптора from_slot:from_fd на to_slot:to_fd (spawn)
+int fd_copy(int from_slot, int from_fd, int to_slot, int to_fd) {
+    if (from_fd < 0 || from_fd >= MAX_FD || to_fd < 0 || to_fd >= MAX_FD)
+        return -1;
+    struct fd_ref r = fds[from_slot][from_fd];
+    if (r.type == FD_NONE)
+        return -1;
+    ref_add(r.type, r.obj);
+    fd_install(to_slot, to_fd, r.type, r.obj);
+    return 0;
 }
 
 void* fd_object(int slot, int fd, int type) {

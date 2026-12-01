@@ -3,6 +3,9 @@
 // Без фрагментации (DF), TTL 64. Пакет, для которого ещё нет MAC,
 // ставится в очередь (4 места), ARP-запрос повторяется раз в секунду,
 // после 3 попыток пакеты выбрасываются.
+// Пакеты самому себе (свой адрес) идут не в карту, а в очередь петли:
+// её разбирает net_poll, как принятые кадры. Сразу вызывать ip_input
+// нельзя — ответ на ответ превратился бы в глубокую рекурсию на стеке ядра.
 // ============================================
 
 #include "net.h"
@@ -22,6 +25,39 @@ struct pending {
 
 static struct pending* pend;            // kmalloc при первом использовании
 static u16 ip_id = 1;
+
+#define LOOP_Q 64
+static u8* loopq[LOOP_Q];               // пакеты самому себе (kmalloc)
+static u32 looplen[LOOP_Q];
+static int lq_head = 0, lq_count = 0;
+
+static int loop_send(const u8* pkt, u32 len) {
+    if (lq_count == LOOP_Q)
+        return NET_E_NOMEM;             // переполнение: пакет потерян (TCP повторит)
+    u8* b = (u8*)kmalloc(len);
+    if (!b)
+        return NET_E_NOMEM;
+    net_copy(b, pkt, len);
+    int at = (lq_head + lq_count) % LOOP_Q;
+    loopq[at] = b;
+    looplen[at] = len;
+    lq_count++;
+    return 0;
+}
+
+// из net_poll: разобрать пакеты петли (только те, что были до вызова)
+int ip_loop_poll(void) {
+    int n = lq_count;
+    for (int k = 0; k < n; k++) {
+        u8* b = loopq[lq_head];
+        u32 len = looplen[lq_head];
+        lq_head = (lq_head + 1) % LOOP_Q;
+        lq_count--;
+        ip_input(b, len);
+        kfree(b);
+    }
+    return n;
+}
 
 u32 ip_route(u32 dst) {
     if (dst == 0xFFFFFFFF || (dst & netcfg.mask) == (netcfg.ip & netcfg.mask))
@@ -60,6 +96,8 @@ int ip_send(u32 dst, u8 proto, const void* payload, u32 len) {
     put16(h + 10, net_fold(net_sum(h, 20, 0)));
     net_copy(pkt + 20, payload, len);
 
+    if (dst == netcfg.ip)
+        return loop_send(pkt, 20 + len);
     u32 hop = ip_route(dst);
     if (!hop)
         return NET_E_UNREACH;

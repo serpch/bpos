@@ -3,11 +3,11 @@
 # Использование: python3 mkfs.py <root_dir> <output.bin> [total_sectors]
 #
 # Раскладка FS (номера LBA — в образе bpos.img):
-#   LBA 256: суперблок [magic "BFS3", num_slots u32, total_sectors u32]
-#   LBA 257..280: таблица записей, 256 записей по 48 байт:
+#   LBA 1024: суперблок [magic "BFS3", num_slots u32, total_sectors u32]
+#   LBA 1025..1048: таблица записей, 256 записей по 48 байт:
 #            name[28], mtime (Unix), lba, size, parent (индекс записи каталога или
 #            0xFFFFFFFF — корень), flags (бит 0 — каталог)
-#   LBA 281+: данные файлов, выровнены по секторам
+#   LBA 1049+: данные файлов, выровнены по секторам
 # Ядро (kernel/fs.c) размещает новые данные first-fit в свободных промежутках.
 
 import os
@@ -17,9 +17,9 @@ import sys
 MAGIC = 0x33534642                 # "BFS3"
 SECTOR = 512
 MAX_ENTRIES = 256
-SUPER_LBA = 256
+SUPER_LBA = 1024
 DIR_SECTORS = 24
-DATA_LBA_START = SUPER_LBA + 1 + DIR_SECTORS   # 281
+DATA_LBA_START = SUPER_LBA + 1 + DIR_SECTORS   # 1049
 ENTRY_FMT = "<28sIIIII"            # name[28], mtime, lba, size, parent, flags = 48 байт
 NAME_LEN = 27
 ROOT = 0xFFFFFFFF

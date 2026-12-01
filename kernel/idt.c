@@ -44,6 +44,12 @@ static struct idt_entry idt[IDT_ENTRIES];
 extern void irq0_stub(void);
 extern void irq1_stub(void);
 extern void irq12_stub(void);
+extern void irq5_stub(void);
+extern void irq9_stub(void);
+extern void irq10_stub(void);
+extern void irq11_stub(void);
+void e1000_irq_handler(void);
+extern int e1000_irq;
 extern void syscall_stub(void);
 extern void isr0(void);  extern void isr1(void);  extern void isr2(void);
 extern void isr3(void);  extern void isr4(void);  extern void isr5(void);
@@ -103,6 +109,10 @@ void idt_init(void) {
     idt_set_gate(IRQ0_VECTOR, (u64)irq0_stub, GATE_KERNEL);
     idt_set_gate(IRQ1_VECTOR, (u64)irq1_stub, GATE_KERNEL);
     idt_set_gate(IRQ12_VECTOR, (u64)irq12_stub, GATE_KERNEL);
+    idt_set_gate(32 + 5, (u64)irq5_stub, GATE_KERNEL);
+    idt_set_gate(32 + 9, (u64)irq9_stub, GATE_KERNEL);
+    idt_set_gate(32 + 10, (u64)irq10_stub, GATE_KERNEL);
+    idt_set_gate(32 + 11, (u64)irq11_stub, GATE_KERNEL);
     idt_set_gate(SYSCALL_VECTOR, (u64)syscall_stub, GATE_USER);
     // NMI, #DF и #MC — на отдельном стеке (IST1 в TSS): так #DF при испорченном
     // стеке ядра покажет красный экран, а не превратится в тройную ошибку и сброс
@@ -168,6 +178,19 @@ static void kernel_panic(struct frame* f) {
         __asm__ volatile("hlt");
 }
 
+// открыть линию IRQ устройства PCI в маске PIC: 0 или -1 (нет заглушки)
+int irq_enable(int irq) {
+    if (irq != 5 && irq != 9 && irq != 10 && irq != 11)
+        return -1;
+    if (irq < 8) {
+        outb(0x21, inb(0x21) & (u8)~(1u << irq));
+    } else {
+        outb(0xA1, inb(0xA1) & (u8)~(1u << (irq - 8)));
+        outb(0x21, inb(0x21) & (u8)~(1u << 2));     // каскад
+    }
+    return 0;
+}
+
 // вызывается из int_common (interrupts.asm); возвращает кадр для iretq
 u64 int_dispatch(struct frame* f) {
     u64 v = f->vector;
@@ -188,6 +211,15 @@ u64 int_dispatch(struct frame* f) {
         break;
     case IRQ12_VECTOR:
         irq12_handler();
+        break;
+    case 32 + 5: case 32 + 9: case 32 + 10: case 32 + 11:
+        // линия PCI: подтвердить у устройства (иначе она так и останется поднятой),
+        // пакеты разберёт net_poll в главном цикле — hlt уже прерван
+        if ((int)v - 32 == e1000_irq)
+            e1000_irq_handler();
+        if (v >= 40)
+            outb(0xA0, 0x20);           // EOI slave
+        outb(0x20, 0x20);               // EOI master
         break;
     case SYSCALL_VECTOR:
         return syscall_dispatch(f);

@@ -24,6 +24,7 @@ struct udp_sock {
     u16 peer_port;
     u32 head, tail;
     struct dgram* q;                    // UDP_QUEUE датаграмм (kmalloc)
+    int refs;                           // дескрипторов на сокет
 };
 
 static struct udp_sock socks[UDP_SOCKETS];
@@ -100,14 +101,19 @@ void* udp_open(u16 port) {
         s->peer_ip = 0;
         s->peer_port = 0;
         s->head = s->tail = 0;
+        s->refs = 1;
         return s;
     }
     return 0;
 }
 
+void udp_hold(void* sp) {
+    ((struct udp_sock*)sp)->refs++;
+}
+
 void udp_close(void* sp) {
     struct udp_sock* s = (struct udp_sock*)sp;
-    if (!s || !s->used)
+    if (!s || !s->used || --s->refs > 0)
         return;
     kfree(s->q);
     s->q = 0;

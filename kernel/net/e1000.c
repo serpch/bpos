@@ -19,7 +19,12 @@
 #define REG_STATUS 0x0008
 #define REG_EERD   0x0014
 #define REG_ICR    0x00C0
+#define REG_IMS    0x00D0
 #define REG_IMC    0x00D8
+#define INT_LSC    (1u << 2)            // смена состояния линка
+#define INT_RXDMT0 (1u << 4)            // кольцо приёма почти пусто
+#define INT_RXO    (1u << 6)            // переполнение приёма
+#define INT_RXT0   (1u << 7)            // кадр принят
 #define REG_RCTL   0x0100
 #define REG_TCTL   0x0400
 #define REG_TIPG   0x0410
@@ -93,6 +98,17 @@ static u16 eeprom_read(u8 addr) {
     return 0;
 }
 
+int e1000_irq = -1;                     // линия IRQ (из PCI 0x3C) или -1 — только опрос
+volatile u32 e1000_irq_count;
+
+// из int_dispatch: чтение ICR снимает запрос прерывания
+void e1000_irq_handler(void) {
+    (void)rd(REG_ICR);
+    e1000_irq_count++;
+}
+
+int irq_enable(int irq);                // idt.c
+
 int e1000_init(void) {
     static const u16 ids[] = { 0x100E, 0x100F, 0x10D3 };
     int slot = -1;
@@ -106,7 +122,7 @@ int e1000_init(void) {
     u32 cmd = pci_read32(0, (u8)slot, 0, 0x04);
     pci_write32(0, (u8)slot, 0, 0x04, cmd | 0x06);
 
-    wr(REG_IMC, 0xFFFFFFFF);            // прерывания выключены (опрос)
+    wr(REG_IMC, 0xFFFFFFFF);            // прерывания выключены до настройки колец
     wr(REG_CTRL, rd(REG_CTRL) | CTRL_RST);
     for (volatile int i = 0; i < 100000; i++) {}
     wr(REG_IMC, 0xFFFFFFFF);
@@ -165,9 +181,17 @@ int e1000_init(void) {
     wr(REG_TIPG, 10 | (8u << 10) | (6u << 20));
     rx_next = 0;
     tx_next = 0;
-    klog("e1000: PCI slot %d, mmio %p, MAC %x:%x:%x:%x:%x:%x, link %s", slot, (u64)(uptr)mmio,
-         netcfg.mac[0], netcfg.mac[1], netcfg.mac[2], netcfg.mac[3], netcfg.mac[4], netcfg.mac[5],
-         (rd(REG_STATUS) & 2) ? "up" : "down");
+
+    // прерывание о приёме: hlt главного цикла просыпается сразу, а не на тике
+    int line = (int)(pci_read32(0, (u8)slot, 0, 0x3C) & 0xFF);
+    if (irq_enable(line) == 0) {
+        e1000_irq = line;
+        (void)rd(REG_ICR);
+        wr(REG_IMS, INT_RXT0 | INT_RXO | INT_RXDMT0 | INT_LSC);
+    }
+    klog("e1000: PCI slot %d, mmio %p, IRQ %d, MAC %x:%x:%x:%x:%x:%x, link %s", slot, (u64)(uptr)mmio,
+         e1000_irq, netcfg.mac[0], netcfg.mac[1], netcfg.mac[2], netcfg.mac[3], netcfg.mac[4],
+         netcfg.mac[5], (rd(REG_STATUS) & 2) ? "up" : "down");
     return 0;
 }
 

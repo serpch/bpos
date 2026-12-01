@@ -10,7 +10,7 @@
 [BITS 16]
 [ORG 0x7C00]
 
-KERNEL_SECTORS  equ 127             ; секторов за один вызов; ядро — 2 вызова (127 КБ, LBA 1..254)
+CHUNK           equ 64              ; секторов за один вызов INT 13h (32 КБ)
 KERNEL_ADDR     equ 0x7E00          ; куда грузить ядро (сразу после бутсектора)
 FONT_ADDR       equ 0x1000          ; копия шрифта 8x16 из VGA BIOS (4 КБ)
 
@@ -37,21 +37,32 @@ start:
     cmp bx, 0xAA55
     jne disk_error
 
-    ; --- загрузка ядра: INT 13h AH=42h, два вызова по 127 секторов ---
-    ; LBA 1..127 -> 07E0:0000, LBA 128..254 -> 17C0:0000 (0x7E00 + 65024);
-    ; каждый вызов укладывается в свой сегмент 64 КБ
+    ; --- загрузка ядра: INT 13h AH=42h порциями по 64 сектора (32 КБ) ---
+    ; сколько секторов читать, вписывает build.sh в kernel_sectors (смещение 508);
+    ; порция i -> сегмент 0x07E0 + i*0x800, LBA 1 + i*64
+    mov cx, [kernel_sectors]
+.next_chunk:
+    jcxz .loaded
+    mov ax, CHUNK
+    cmp cx, ax
+    jae .full
+    mov ax, cx                      ; последняя порция — остаток
+.full:
+    mov [dap_count], ax
+    push cx
+    push ax
     mov si, dap
     mov ah, 0x42
     mov dl, [boot_drive]
     int 0x13
+    pop ax
+    pop cx
     jc disk_error
-    mov word [dap_seg], (KERNEL_ADDR + KERNEL_SECTORS * 512) >> 4
-    mov word [dap_lba], 1 + KERNEL_SECTORS
-    mov si, dap
-    mov ah, 0x42
-    mov dl, [boot_drive]
-    int 0x13
-    jc disk_error
+    sub cx, ax
+    add word [dap_seg], CHUNK * 512 / 16
+    add dword [dap_lba], CHUNK
+    jmp .next_chunk
+.loaded:
 
     mov si, msg_ok
     call print
@@ -115,14 +126,15 @@ align 4
 dap:
     db 0x10                         ; размер пакета
     db 0
-    dw KERNEL_SECTORS               ; сколько секторов
+dap_count:
+    dw CHUNK                        ; сколько секторов
     dw 0x0000                       ; смещение буфера
 dap_seg:
     dw KERNEL_ADDR >> 4             ; сегмент буфера (0x07E0 -> 0x7E00)
 dap_lba:
     dq 1                            ; стартовый LBA (0 — это мы)
 
-msg_boot     db "BpOS v3.0: bootloader started", 13, 10, 0
+msg_boot     db "BpOS v3.1: bootloader started", 13, 10, 0
 msg_ok       db "Kernel loaded, entering protected mode...", 13, 10, 0
 msg_disk_err db "DISK READ ERROR!", 13, 10, 0
 
@@ -169,5 +181,6 @@ init_pm:
     mov esp, 0x90000                ; новый стек подальше от кода
     jmp KERNEL_ADDR                 ; передаём управление 32-битному ядру
 
-times 510 - ($ - $$) db 0           ; добить нулями до 510 байт
+times 508 - ($ - $$) db 0           ; добить нулями до 508 байт
+kernel_sectors dw 0                 ; размер ядра в секторах (вписывает build.sh)
 dw 0xAA55                           ; сигнатура загрузочного сектора

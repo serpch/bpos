@@ -17,6 +17,7 @@ SECTIONS
     __bss_start = .;
     .bss : { *(.bss*) *(COMMON) }
     __bss_end = .;
+    ASSERT(__bss_end <= 0x80000, "kernel + bss overlaps the kernel stack (must end below 0x80000)")
 
     /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }
 }
