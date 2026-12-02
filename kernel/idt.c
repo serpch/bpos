@@ -19,6 +19,7 @@
 #define IRQ1_VECTOR 33          // IRQ1 после ремапа -> вектор 33
 #define IRQ12_VECTOR 44         // IRQ12 (мышь PS/2) на slave PIC -> вектор 44
 #define SYSCALL_VECTOR 0x80
+#define LINUX_SYSCALL_VECTOR 0x81      // не вектор IDT: кадр от linux_syscall_entry
 
 #define GATE_KERNEL 0x8E        // 64-битный interrupt gate, DPL0
 #define GATE_USER   0xEE        // то же, но вызывается из ring 3 (int 0x80)
@@ -69,6 +70,7 @@ void irq0_handler(void);
 void irq1_handler(void);
 void irq12_handler(void);
 u64  syscall_dispatch(struct frame* f);
+u64  linux_syscall(struct frame* f);    // linux.c
 
 static void idt_set_gate(int n, u64 handler, u8 type_attr) {
     idt[n].offset_low  = (u16)(handler & 0xFFFF);
@@ -231,6 +233,8 @@ static u64 dispatch(struct frame* f) {
         break;
     case SYSCALL_VECTOR:
         return syscall_dispatch(f);
+    case LINUX_SYSCALL_VECTOR:          // инструкция syscall (linux.c)
+        return linux_syscall(f);
     }
     return (u64)(uptr)f;
 }

@@ -50,11 +50,12 @@ struct elf_image {
     u64  cr3, entry, rsp, argv, brk;
     char name[16];
 };
-int  elf_load(const char* path, int cwd, int argc, char** argv, struct elf_image* out);
+int  elf_load(const char* path, int cwd, int argc, char** argv, char** envp, struct elf_image* out);
 long task_fork(struct frame* f);        // pid ребёнка (у ребёнка вызов вернёт 0) или <0
-long task_exec(struct frame* f, const char* path, int argc, char** argv);   // 0 или <0 (процесс прежний)
+long task_exec(struct frame* f, const char* path, int argc, char** argv, char** envp);   // 0 или <0 (процесс прежний); envp 0 — по умолчанию
 long task_mmap(u64 len, u32 prot, u32 flags, int fd, u32 off);
 int  task_munmap(u64 addr);
+int  task_munmap_range(u64 addr, u64 len);   // munmap Linux
 int  task_page_fault(u64 addr, u64 err);    // 0 — исправлено, 1 — нет, -1 — нет памяти
 
 int  task_catches_intr(int pid);
@@ -74,5 +75,20 @@ struct task_info {
 };
 int  task_info(int slot, struct task_info* o);
 int  task_current_pid(void);
+
+// программы Linux (linux.c, tty.c)
+int  task_is_linux(void);
+void task_mark_linux(void);
+int  task_pid_is_linux(int pid);
+void task_set_fs_base(u64 base);
+u64  task_fs_base(void);
+int  task_pgid_of(int pid);             // 0 — текущий; -1 — нет такого
+int  task_setpgid(int pid, int pgid);   // 0 или -1
+int  task_is_descendant(int pid, int anc);
+int  task_list_pids(int* out, int max);
+int  task_parent_pid(void);
+u64  task_brk_base(void);
+u64  task_set_brk(u64 want);
+int  task_wait_linux(int pid, int options, int* status);   // pid, 0 — ждать, -10 — нет детей
 
 #endif

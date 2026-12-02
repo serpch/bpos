@@ -116,3 +116,22 @@ STUB_NOERR isr28, 28
 STUB_ERR   isr29, 29
 STUB_ERR   isr30, 30
 STUB_NOERR isr31, 31
+
+; --- вход по инструкции syscall (программы Linux, v3.9) ---
+; CPU: rcx = rip возврата, r11 = rflags, IF/DF/TF сброшены (FMASK), стек —
+; ещё пользовательский. Берём стек ядра задачи (тот же, что tss.rsp0) и
+; кладём кадр как у прерывания — дальше общий путь int_common и iretq.
+extern syscall_kstack
+extern syscall_user_rsp
+global linux_syscall_entry
+linux_syscall_entry:
+    mov [rel syscall_user_rsp], rsp
+    mov rsp, [rel syscall_kstack]
+    push 0x1B                           ; ss — данные пользователя
+    push qword [rel syscall_user_rsp]   ; rsp
+    push r11                            ; rflags
+    push 0x23                           ; cs — код пользователя
+    push rcx                            ; rip
+    push 0                              ; err
+    push 0x81                           ; вектор «syscall Linux»
+    jmp int_common

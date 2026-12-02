@@ -46,6 +46,8 @@ void fs_ref_entry(int id);              // +1 к открытию (mmap), пар
 long fs_pread(int id, u32 off, void* buf, u32 len);         // байт прочитано или FS_E_*
 long fs_pwrite(int id, u32 off, const void* buf, u32 len);  // байт записано или FS_E_*
 u32  fs_entry_size(int id);
+u32  fs_entry_mtime(int id);            // FS_ROOT — время загрузки
+int  fs_truncate_entry(int id, u32 size);   // обрезать или дополнить нулями: 0 или FS_E_*
 int  fs_sync(void);                     // кэш, bitmap и таблица — на диск
 void fs_sync_tick(void);                // из главного цикла: fs_sync раз в секунду
 int  fs_check(int fix, char* out, u32 max);   // fsck: число проблем, отчёт текстом

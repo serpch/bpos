@@ -69,6 +69,12 @@ void gdt_init(void) {
         :: "m"(p) : "rax", "memory");
 }
 
+// для входа по syscall (interrupts.asm): стек ядра текущей задачи и место
+// под пользовательский rsp на время входа (IF=0, один процессор)
+u64 syscall_kstack;
+u64 syscall_user_rsp;
+
 void gdt_set_kernel_stack(u64 rsp0) {
     tss.rsp0 = rsp0;
+    syscall_kstack = rsp0;
 }

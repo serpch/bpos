@@ -32,6 +32,9 @@ struct sigstate {
     u32 flags[NSIG];
     u64 handler[NSIG];                  // SIG_DFL, SIG_IGN или адрес в процессе
     u64 restorer;                       // заглушка sigreturn в libbp
+    u32 blocked;                        // маска (rt_sigprocmask): ждут, пока не снимут
+    u32 saved_mask;                     // rt_sigsuspend: маска до вызова
+    u32 suspending;                     // ждём в rt_sigsuspend / pause
 };
 
 u64  signal_deliver(u64 rsp);           // при возврате в ring 3 (int_dispatch)

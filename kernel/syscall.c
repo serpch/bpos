@@ -79,13 +79,13 @@ static u64 current_cr3(void) {
     return cr3;
 }
 
-static int user_ok(u64 ptr, u64 len) {
+int user_ok(u64 ptr, u64 len) {
     // страницы кучи и стека выделяются по требованию: дотронуться за процесс
     return len == 0 || (task_prepare_user(ptr, len) == 0 && user_ptr_ok(current_cr3(), ptr, len));
 }
 
 // скопировать строку из памяти процесса (с проверкой каждого байта)
-static int copy_user_str(char* dst, u64 src, int max) {
+int copy_user_str(char* dst, u64 src, int max) {
     for (int i = 0; i < max; i++) {
         if (!user_ok(src + i, 1))
             return -1;
@@ -96,7 +96,7 @@ static int copy_user_str(char* dst, u64 src, int max) {
     return -1;                          // слишком длинная
 }
 
-static long console_write(const char* s, u64 len) {
+long console_write(const char* s, u64 len) {
     u8 attr = vga_attr(VGA_LIGHT_GRAY, VGA_BLACK);
     // кто-то другой (шелл ядра, другой процесс) писал после нас и оставил
     // недописанную строку — начинаем со своей строки
@@ -478,7 +478,7 @@ u64 syscall_dispatch(struct frame* f) {
         if (!argc)
             kargv[argc++] = ebuf;
         kargv[argc] = 0;
-        r = task_exec(f, ebuf, argc, kargv);
+        r = task_exec(f, ebuf, argc, kargv, 0);
         if (r == 0)
             return (u64)(uptr)f;        // кадр уже новой программы
         break;

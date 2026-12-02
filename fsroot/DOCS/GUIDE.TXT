@@ -50,3 +50,8 @@ Line editing:
   Ctrl+C - drop the typed line; lines up to 160 chars scroll sideways
 
 Remote shell: telnetd &   then on the host: telnet localhost 2323
+
+Linux programs (static x86_64 Linux binaries run as they are):
+  lua /DOCS/FIB.LUA   Lua 5.4; plain 'lua' - interactive, os.exit() to leave
+  busybox sh       BusyBox ash: ls, find, grep, sed, awk, vi, less, tar...
+  busybox --list   all applets;  ltest - libc self test

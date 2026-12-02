@@ -669,6 +669,29 @@ u32 fs_entry_size(int id) {
     return dir[id].size;
 }
 
+u32 fs_entry_mtime(int id) {
+    return id == FS_ROOT ? time_boot() : dir[id].mtime;
+}
+
+int fs_truncate_entry(int id, u32 size) {
+    if (id < 0 || id >= fs_num || is_dir(id))
+        return FS_E_ISDIR;
+    if (size <= dir[id].size) {
+        truncate_to(id, size);
+    } else {                            // дополнить нулями (блоки выделит fs_pwrite)
+        static const u8 zeros[512];
+        while (dir[id].size < size) {
+            u32 n = size - dir[id].size > sizeof(zeros) ? (u32)sizeof(zeros) : size - dir[id].size;
+            long w = fs_pwrite(id, dir[id].size, zeros, n);
+            if (w <= 0)
+                return w < 0 ? (int)w : FS_E_FULL;
+        }
+    }
+    dir[id].mtime = time_now();
+    mark_entry(id);
+    return 0;
+}
+
 long fs_pread(int id, u32 off, void* buf, u32 len) {
     struct fs_entry* e = &dir[id];
     if (off >= e->size)

@@ -34,7 +34,14 @@ struct pipe {
     u8  data[PIPE_SIZE];
 };
 
+struct odir {
+    int refs;
+    int id;                             // запись каталога или FS_ROOT
+    int iter;                           // позиция для fs_dir_next
+};
+
 static struct fd_ref fds[MAX_TASKS][MAX_FD];
+static u8 fdfl[MAX_TASKS][MAX_FD];      // FDF_CLOEXEC, FDF_NONBLOCK
 
 
 // --- файлы: читаются и пишутся по блокам (fs_pread/fs_pwrite), без буфера ---
@@ -96,6 +103,8 @@ static void pipe_release(struct pipe* p, int writer) {
 static void ref_add(int type, void* obj) {
     if (type == FD_FILE)
         ((struct ofile*)obj)->refs++;
+    else if (type == FD_DIR)
+        ((struct odir*)obj)->refs++;
     else if (type == FD_PIPE_R)
         ((struct pipe*)obj)->refs_r++;
     else if (type == FD_PIPE_W)
@@ -111,6 +120,11 @@ static void ref_add(int type, void* obj) {
 static int ref_drop(int type, void* obj) {
     if (type == FD_FILE)
         return file_release((struct ofile*)obj);
+    if (type == FD_DIR) {
+        if (--((struct odir*)obj)->refs <= 0)
+            kfree(obj);
+        return 0;
+    }
     if (type == FD_TCP) {               // соединение закроется с последней ссылкой
         tcp_close(obj);
         return 0;
@@ -130,6 +144,7 @@ void fd_init_task(int slot) {
     for (int i = 0; i < MAX_FD; i++) {
         fds[slot][i].type = FD_NONE;
         fds[slot][i].obj = 0;
+        fdfl[slot][i] = 0;
     }
     fds[slot][0].type = FD_CON_IN;
     fds[slot][1].type = FD_CON_OUT;
@@ -143,6 +158,7 @@ void fd_install(int slot, int fd, int type, void* obj) {
         ref_drop(r->type, r->obj);
     r->type = type;
     r->obj = obj;
+    fdfl[slot][fd] = 0;
 }
 
 int fd_type(int slot, int fd) {
@@ -186,6 +202,15 @@ long fd_read(int slot, int fd, u8* dst, u64 len) {
         return tty_read((struct tty*)fds[slot][fd].obj, task_current_pid(), dst, (u32)len);
     if (t == FD_PTY_M)
         return pty_master_read((struct tty*)fds[slot][fd].obj, dst, (u32)len);
+    if (t == FD_NULL)
+        return 0;
+    if (t == FD_ZERO) {
+        for (u64 i = 0; i < len; i++)
+            dst[i] = 0;
+        return (long)len;
+    }
+    if (t == FD_DIR)
+        return FS_E_ISDIR;
     if (t == FD_TCP)
         return tcp_recv(fds[slot][fd].obj, dst, (u32)len);         // NET_WOULD_BLOCK == FD_WOULD_BLOCK
     if (t == FD_UDP)
@@ -217,6 +242,8 @@ long fd_write(int slot, int fd, const u8* src, u64 len) {
         f->pos += (u32)n;
         return n;
     }
+    if (t == FD_NULL || t == FD_ZERO)
+        return (long)len;
     if (t == FD_PTY_S)
         return pty_slave_write((struct tty*)fds[slot][fd].obj, src, (u32)len);
     if (t == FD_PTY_M)
@@ -246,6 +273,7 @@ int fd_close(int slot, int fd) {
     int rc = ref_drop(fds[slot][fd].type, fds[slot][fd].obj);
     fds[slot][fd].type = FD_NONE;
     fds[slot][fd].obj = 0;
+    fdfl[slot][fd] = 0;
     return rc;
 }
 
@@ -381,6 +409,9 @@ int fd_ready(int slot, int fd) {
         return -1;
     case FD_FILE:
     case FD_CON_OUT:
+    case FD_NULL:
+    case FD_ZERO:
+    case FD_DIR:
         return POLLIN | POLLOUT;
     case FD_CON_IN:
         return tty_poll_in(tty_console(), task_current_pid()) ? POLLIN : 0;
@@ -420,4 +451,134 @@ int fd_file_entry(int slot, int fd, int* writable) {
     struct ofile* f = (struct ofile*)fds[slot][fd].obj;
     *writable = f->writable;
     return f->id;
+}
+
+// --- для программ Linux ---
+
+int fd_lowest_free(int slot, int min) {
+    for (int i = min < 0 ? 0 : min; i < MAX_FD; i++)
+        if (fds[slot][i].type == FD_NONE)
+            return i;
+    return -1;
+}
+
+int fd_dup_to(int slot, int oldfd, int min) {
+    if (oldfd < 0 || oldfd >= MAX_FD || fds[slot][oldfd].type == FD_NONE)
+        return -1;
+    int n = fd_lowest_free(slot, min);
+    if (n < 0)
+        return -24;                     // EMFILE
+    struct fd_ref r = fds[slot][oldfd];
+    ref_add(r.type, r.obj);
+    fds[slot][n] = r;
+    fdfl[slot][n] = 0;
+    return n;
+}
+
+int fd_open_dir(int slot, int id) {
+    int fd = fd_lowest_free(slot, 3);
+    if (fd < 0)
+        return -24;
+    struct odir* d = (struct odir*)kmalloc(sizeof(struct odir));
+    if (!d)
+        return FS_E_NOMEM;
+    d->refs = 1;
+    d->id = id;
+    d->iter = 0;
+    fds[slot][fd].type = FD_DIR;
+    fds[slot][fd].obj = d;
+    fdfl[slot][fd] = 0;
+    return fd;
+}
+
+int fd_open_special(int slot, int type) {
+    int fd = fd_lowest_free(slot, 3);
+    if (fd < 0)
+        return -24;
+    fds[slot][fd].type = type;
+    fds[slot][fd].obj = 0;
+    fdfl[slot][fd] = 0;
+    return fd;
+}
+
+int fd_get_flags(int slot, int fd) {
+    if (fd < 0 || fd >= MAX_FD || fds[slot][fd].type == FD_NONE)
+        return -1;
+    return fdfl[slot][fd];
+}
+
+int fd_set_flags(int slot, int fd, int flags) {
+    if (fd < 0 || fd >= MAX_FD || fds[slot][fd].type == FD_NONE)
+        return -1;
+    fdfl[slot][fd] = (u8)flags;
+    return 0;
+}
+
+void fd_fork_flags(int from_slot, int to_slot) {
+    for (int i = 0; i < MAX_FD; i++)
+        fdfl[to_slot][i] = fds[to_slot][i].type != FD_NONE ? fdfl[from_slot][i] : 0;
+}
+
+void fd_exec_cloexec(int slot) {
+    for (int i = 0; i < MAX_FD; i++)
+        if (fds[slot][i].type != FD_NONE && (fdfl[slot][i] & FDF_CLOEXEC))
+            fd_close(slot, i);
+}
+
+long fd_lseek(int slot, int fd, long off, int whence) {
+    int t = fd_type(slot, fd);
+    if (t == FD_DIR) {
+        if (off != 0 || whence != 0)
+            return -22;                 // EINVAL: каталог — только к началу
+        ((struct odir*)fds[slot][fd].obj)->iter = 0;
+        return 0;
+    }
+    if (t == FD_NULL || t == FD_ZERO)
+        return 0;
+    if (t != FD_FILE)
+        return t == FD_NONE ? -9 : -29;     // EBADF, ESPIPE
+    struct ofile* f = (struct ofile*)fds[slot][fd].obj;
+    long base = whence == 0 ? 0 : whence == 1 ? (long)f->pos : whence == 2 ? (long)fs_entry_size(f->id) : -1;
+    if (base < 0)
+        return -22;
+    long np = base + off;
+    if (np < 0 || np > 0x7FFFFFFFl)
+        return -22;
+    f->pos = (u32)np;
+    return np;
+}
+
+int fd_dir_id(int slot, int fd) {
+    if (fd_type(slot, fd) != FD_DIR)
+        return -100;
+    return ((struct odir*)fds[slot][fd].obj)->id;
+}
+
+int fd_dir_next(int slot, int fd, struct fs_dirent* out, u64* cookie) {
+    if (fd_type(slot, fd) != FD_DIR)
+        return -1;
+    struct odir* d = (struct odir*)fds[slot][fd].obj;
+    int r = fs_dir_next(d->id, &d->iter, out);
+    *cookie = (u64)(u32)d->iter;
+    return r;
+}
+
+void fd_dir_seek(int slot, int fd, u64 cookie) {
+    if (fd_type(slot, fd) == FD_DIR)
+        ((struct odir*)fds[slot][fd].obj)->iter = (int)cookie;
+}
+
+int fd_truncate(int slot, int fd, u32 size) {
+    if (fd_type(slot, fd) != FD_FILE)
+        return -22;
+    struct ofile* f = (struct ofile*)fds[slot][fd].obj;
+    if (!f->writable)
+        return -22;
+    return fs_truncate_entry(f->id, size);
+}
+
+u64 fd_dir_tell(int slot, int fd) {
+    if (fd_type(slot, fd) != FD_DIR)
+        return 0;
+    return (u64)(u32)((struct odir*)fds[slot][fd].obj)->iter;
 }

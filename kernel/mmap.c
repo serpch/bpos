@@ -181,6 +181,63 @@ int mm_unmap(struct mm* m, u64 cr3, u64 addr) {
     return 0;
 }
 
+// снять страницы [from, to) области (файл области остаётся открытым)
+static void unmap_pages(struct vma* v, u64 cr3, u64 from, u64 to) {
+    for (u64 va = from; va < to; va += 4096) {
+        int dirty = 0;
+        u32 page = vmm_unmap_page(cr3, va, &dirty);
+        if (!page)
+            continue;
+        if (dirty && v->file >= 0 && (v->flags & MAP_SHARED))
+            cache_mark_dirty(page);
+        pmm_free_page(page);
+    }
+}
+
+// munmap Linux: снять [addr, addr+len) — целые области, их начало, конец или
+// середину (тогда область делится на две). 0 или -1 (нет места под половину)
+int mm_unmap_range(struct mm* m, u64 cr3, u64 addr, u64 len) {
+    if ((addr & 0xFFF) || !len)
+        return -1;
+    u64 end = addr + ((len + 4095) & ~0xFFFull);
+    for (int i = 0; i < MAX_VMA; i++) {
+        struct vma* v = &m->v[i];
+        if (!v->len)
+            continue;
+        u64 vs = v->start, ve = v->start + v->len;
+        if (end <= vs || addr >= ve)
+            continue;
+        if (addr <= vs && end >= ve) {              // целиком
+            unmap_vma(v, cr3);
+        } else if (addr <= vs) {                    // начало
+            unmap_pages(v, cr3, vs, end);
+            v->off += (u32)(end - vs);
+            v->start = end;
+            v->len = ve - end;
+        } else if (end >= ve) {                     // конец
+            unmap_pages(v, cr3, addr, ve);
+            v->len = addr - vs;
+        } else {                                    // середина: хвост — отдельная область
+            int k = 0;
+            while (k < MAX_VMA && m->v[k].len)
+                k++;
+            if (k == MAX_VMA)
+                return -1;
+            struct vma* t = &m->v[k];
+            *t = *v;
+            t->start = end;
+            t->len = ve - end;
+            t->off = v->off + (u32)(end - vs);
+            if (t->file >= 0)
+                fs_ref_entry(t->file);
+            unmap_pages(v, cr3, addr, end);
+            v->len = addr - vs;
+        }
+    }
+    cache_trim();
+    return 0;
+}
+
 void mm_release(struct mm* m, u64 cr3) {
     for (int i = 0; i < MAX_VMA; i++)
         if (m->v[i].len)

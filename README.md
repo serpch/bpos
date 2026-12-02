@@ -7,7 +7,8 @@
 `/BIN/SH.ELF` — с конвейерами, перенаправлениями и управлением заданиями (Ctrl+Z, `fg`,
 `bg`), сигналы с обработчиками в программах, терминалы (консоль и pty), графическая оболочка, где программы открывают свои окна, часы реального времени,
 звук PC speaker, журнал ядра в COM-порт и сеть: драйвер e1000, IPv4, ICMP, UDP, DHCP,
-DNS, TCP, веб-сервер и удалённый шелл по telnet.
+DNS, TCP, веб-сервер и удалённый шелл по telnet. С v3.9 запускает и программы Linux
+x86_64 (статические, musl): BusyBox, Lua.
 
 ![Графическая оболочка BpOS](docs/screen-gui.png)
 
@@ -42,11 +43,16 @@ os/
 │   │                      # сокет, pty; готовность для poll (fd_ready)
 │   ├── tty.c / tty.h      # терминалы: консоль и pty (мастер/подчинённый), кольцо ввода,
 │   │                      # стек групп переднего плана (setfg), Ctrl+C/Ctrl+Z -> сигналы,
-│   │                      # Ctrl+D, KEY_REDRAW шеллу после чужого вывода
+│   │                      # Ctrl+D, KEY_REDRAW шеллу после чужого вывода; для программ
+│   │                      # Linux — termios, построчный режим с эхом, клавиши VT100, группы
 │   ├── signal.c / .h      # сигналы: кадр на стеке процесса -> обработчик -> sigreturn,
 │   │                      # EINTR / SA_RESTART (отправка и остановка — в task.c)
 │   ├── keys.h             # коды клавиш: Ctrl+буква = 1..26, стрелки/Home/End/Del = 0x80+
-│   ├── elf.c              # загрузчик ELF64 из BFS -> новый процесс, argv на стеке, начало кучи
+│   ├── elf.c              # загрузчик ELF64 из BFS -> новый процесс: стек по правилам Linux
+│   │                      # (argc, argv, envp, auxv), static-pie со сдвигом 0x40000000
+│   ├── linux.c            # системные вызовы Linux x86_64 (инструкция syscall): ~90 вызовов
+│   │                      # поверх файлов, процессов, tty, сигналов и mmap ядра BpOS
+│   ├── cpu.c / cpu.h      # SSE для программ (fxsave на задачу), база FS (TLS), MSR syscall
 │   ├── pit.c / pit.h      # таймер PIT (IRQ0, 100 Гц): счётчик тиков, pit_sleep_ms
 │   ├── rtc.c / rtc.h      # часы CMOS: дата при загрузке -> Unix-время, time_now(), даты
 │   ├── speaker.c / .h     # PC speaker: канал 2 PIT, тон без блокировки (выключает IRQ0)
@@ -104,6 +110,7 @@ os/
 │                          # SYS/ — шрифты и иконки рабочего стола (FONTS.BIN, ICONS.BIN);
 │                          # build.sh добавляет /BIN с программами
 ├── tools/                 # mkfs.py (BFS4), mkassets.py (шрифты, иконки), elfinfo.py, ppm2png.py; nasm/ и zig/ — локально, в .gitignore
+│                          # linux/ — сборка программ Linux: build.sh (WSL), busybox.applets, ltest.c
 ├── docs/                  # скриншоты
 └── build/                 # результат сборки (в .gitignore)
 ```
@@ -643,6 +650,72 @@ int main(void) {
 }
 ```
 
+## Программы Linux
+
+С v3.9 BpOS запускает настоящие программы Linux x86_64, собранные обычным тулчейном
+(gcc + musl, статически). Их не нужно переписывать под BpOS: ядро понимает системные
+вызовы Linux.
+
+```
+/> lua /DOCS/FIB.LUA            # Lua 5.4: fib(50) = 12586269025, слова из POEM.TXT...
+/> lua                          # интерактивно: > print(6 * 7)
+/> busybox sh                   # ash из BusyBox: ls -l, find, awk, sed, vi, less, tar...
+~ # ls -l /BIN | wc -l
+~ # vi /DOCS/POEM.TXT
+~ # hello                       # программы BpOS запускаются и отсюда
+~ # exit
+/> ltest                        # тест libc: файлы, каталоги, время, fork/exec, сигналы
+```
+
+Как устроено:
+
+- **Вход в ядро.** Программы Linux вызывают ядро инструкцией `syscall` (наши — `int 0x80`).
+  MSR STAR/LSTAR/FMASK направляют её в `linux_syscall_entry`: заглушка берёт стек ядра
+  задачи и кладёт кадр как у прерывания, дальше — общий путь и `iretq`. Поэтому
+  переключение задач, сигналы и перезапуск ждущих вызовов (кадр перематывается на 2 байта
+  — у `syscall` их тоже 2) работают как у своих программ.
+- **Таблица вызовов** (`kernel/linux.c`, ~90 номеров): файлы (`openat`, `read`, `writev`,
+  `lseek`, `fstat`, `newfstatat`, `getdents64`, `fcntl`, `ftruncate`...), каталоги как
+  дескрипторы, `/dev/null`, `/dev/zero`, `/dev/tty`; память (`brk`, `mmap`, `munmap` любого
+  куска области); процессы (`fork`, `vfork`, `clone` без потоков, `execve` с окружением,
+  `wait4`, `kill` группам, `setpgid`, `setsid`); сигналы (`rt_sigaction` с `sa_restorer`,
+  `rt_sigprocmask`, `rt_sigsuspend`, `rt_sigreturn`); время (`clock_gettime`, `nanosleep`);
+  `poll`, `select`, `ioctl` терминала, `uname`, `getrandom`, `arch_prctl`. Ошибки —
+  `-errno` Linux. Неизвестный вызов — `-ENOSYS` и строка в `dmesg`.
+- **Запуск.** Стек — по правилам Linux: `argc`, `argv`, `envp`, вспомогательный вектор
+  (`AT_PHDR`, `AT_ENTRY`, `AT_RANDOM`...). Окружение по умолчанию: `PATH=/BIN`, `HOME=/`,
+  `TERM=linux`. Свои программы не заметили разницы: им `argc`/`argv` по-прежнему приходят
+  и в `rdi`/`rsi`.
+- **Адреса.** Пространство пользователя — 0x40000000..0x80000000 (ниже — ядро), поэтому
+  программы Linux собираются с адресом загрузки 0x40000000 (`-Wl,-Ttext-segment=...`)
+  или как static-pie — тогда загрузчик сдвигает образ сам.
+- **SSE и TLS.** musl и gcc используют SSE и сегмент FS. Ядро включает SSE (CR4.OSFXSR),
+  но само собрано без него, поэтому состояние FPU/SSE сохраняется только при
+  переключении задач (`fxsave`/`fxrstor`, 512 байт на задачу) и на время обработчика
+  сигнала. База FS — `arch_prctl`, меняется вместе с задачей.
+- **Терминал.** Программам Linux tty даёт termios: в построчном режиме (ICANON) ядро
+  само собирает строку с эхом, стиранием и Ctrl+D, без него — отдаёт байты, а стрелки и
+  Home/End — последовательностями VT100. `TIOCSPGRP` ставит группу процессов на передний
+  план, поэтому в `ash` работают задания: Ctrl+C, Ctrl+Z, `fg`, `jobs`. Консоль понимает
+  ANSI, нужные `vi`: область прокрутки, вставку и удаление строк, инверсию.
+- **Имена.** ФС не различает регистр, `/bin/...` и `/usr/bin/...` — это `/BIN/...`, а
+  `hello` находится как `HELLO.ELF`: из `busybox sh` запускаются программы BpOS.
+
+Ограничения: только статические программы (динамические — с `ld.so` и `.so` — в
+планах), без потоков, без `/proc`, символических ссылок и сокетов Linux; `mprotect` ничего
+не меняет; на программу — до 48 областей `mmap`.
+
+Сборка — в WSL или Linux (BusyBox нужен `make`):
+
+```bash
+sudo apt install build-essential bzip2 musl-tools
+sh tools/linux/build.sh          # скачает BusyBox 1.36.1 и Lua 5.4.7 в build/ext, соберёт в build/linux
+bash build.sh                    # BUSYBOX.ELF, LUA.ELF, LTEST.ELF окажутся в /BIN
+```
+
+Бинарники в репозиторий не кладутся (BusyBox — GPLv2, исходники качает скрипт);
+без них BpOS собирается как раньше. Список апплетов BusyBox — `tools/linux/busybox.applets`.
+
 ## Процессы и программы
 
 ```
@@ -875,6 +948,14 @@ SA_RESTART: read -> "late" (5), handler ran PASS
       элементы интерфейса `ui_*`, окна меняют размер (`win_resize`), колёсико мыши;
       Часы, Калькулятор, Рисование (BMP), Жизнь в новом стиле; новые Текст, Монитор системы,
       Просмотр; Dock на 10 программ, «Файлы» открывают `.TXT` и `.BMP`
+- [x] Программы Linux v3.9: вход по `syscall`, ~90 вызовов Linux, стек с `envp` и auxv,
+      static-pie, SSE и TLS (fxsave на задачу, база FS), termios и построчный режим, клавиши
+      VT100, группы процессов, частичный `munmap`, каталоги как дескрипторы; BusyBox, Lua 5.4,
+      ltest
+- [ ] Сокеты Unix и `memfd` (v4.0) — основа для Wayland
+- [ ] Композитор Wayland в рабочем столе (v4.1): `wl_compositor`, `wl_shm`, `xdg_shell`, `wl_seat`
+- [ ] Динамические программы (v4.2): `PT_INTERP`, `ld.so`, `.so` из `/LIB`
+- [ ] Потоки (v4.3): `clone(CLONE_VM | CLONE_THREAD)`, `futex`; затем glibc
 - [ ] Ядро в верхней половине адресов (higher-half): пока отложено — предел ядра ~480 КБ
       далеко (ядро ~130 КБ), а переезд меняет «физический адрес = виртуальный» везде
 

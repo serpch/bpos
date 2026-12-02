@@ -3,6 +3,7 @@
 // Точка входа kmain() вызывается из kernel_entry.asm
 // ============================================
 
+#include "cpu.h"
 #include "types.h"
 #include "vga.h"
 #include "mem.h"
@@ -35,7 +36,7 @@ static void ok(void) {
 void kmain(void) {
     serial_init();                      // журнал в COM1 — с первой строки
     vga_clear(vga_attr(VGA_LIGHT_GRAY, VGA_BLACK));
-    klog("BpOS v3.8 starting, serial log %s", serial_present() ? "on COM1" : "off");
+    klog("BpOS v3.9 starting, serial log %s", serial_present() ? "on COM1" : "off");
 
     vga_print("========================================\n", vga_attr(VGA_DARK_GRAY, VGA_BLACK));
     vga_print(" " BPOS_VERSION "\n",vga_attr(VGA_LIGHT_GREEN, VGA_BLACK));
@@ -43,6 +44,7 @@ void kmain(void) {
 
     step("GDT with ring 3 segments + TSS... ");
     gdt_init();
+    cpu_init();                         // SSE для программ, вход по syscall (v3.9)
     ok();
 
     step("Setting up IDT (256 vectors, int 0x80)... ");

@@ -40,4 +40,18 @@ void tty_detach(int pid);               // процесс ушёл в окно: 
 void tty_task_stopped(int pid);         // Ctrl+Z / SIGSTOP: снять с переднего плана
 void tty_output_done(struct tty* t, int pid, const u8* s, u32 len);   // KEY_REDRAW шеллу
 
+// для программ Linux: termios (struct termios ядра Linux, 36 байт), группы
+// процессов на переднем плане, размер окна
+struct ktermios {
+    u32 iflag, oflag, cflag, lflag;
+    u8  line;
+    u8  cc[19];
+};
+void tty_get_termios(struct tty* t, struct ktermios* out);
+void tty_set_termios(struct tty* t, const struct ktermios* in, int pid);
+int  tty_set_pgrp(struct tty* t, int caller, int pgid);   // TIOCSPGRP: 0 или -1
+int  tty_get_pgrp(struct tty* t);                        // TIOCGPGRP
+void tty_winsize(struct tty* t, int* rows, int* cols);
+int  tty_fg_pids(struct tty* t, int* out, int max);      // процессы переднего плана (Ctrl+C)
+
 #endif

@@ -24,13 +24,18 @@ static volatile u32 version = 0;
 //   ESC[2J очистить экран, ESC[H / ESC[r;cH курсор, ESC[K стереть до конца строки,
 //   ESC[nA/B/C/D сдвиг курсора, ESC[0m сброс цвета, ESC[1m яркий, ESC[3Xm/ESC[4Xm
 //   цвет текста/фона, ESC[?25l / ESC[?25h спрятать/показать курсор.
+// v3.9 (vi, less, ash): ESC[1J/2K, ESC[nG/nd, ESC[nL/M (строки), ESC[nP/@/X (символы),
+//   ESC[t;br — область прокрутки, ESC[7m/27m инверсия, ESC 7/8 — сохранить/вернуть
+//   курсор, ESC M — обратный перевод строки, ESC c — сброс.
 enum { ANSI_NONE, ANSI_ESC, ANSI_CSI };
 static int ansi_state = ANSI_NONE;
 static int ansi_params[4];
 static int ansi_nparams = 0;
 static int ansi_private = 0;            // встретился '?'
 static int ansi_color = 0;              // программа задала свой цвет
-static u8  ansi_fg = 7, ansi_bg = 0, ansi_bold = 0;
+static u8  ansi_fg = 7, ansi_bg = 0, ansi_bold = 0, ansi_rev = 0;
+static int scroll_top = 0, scroll_bot = VGA_ROWS - 1;  // область прокрутки (ESC[t;br)
+static int saved_row = 0, saved_col = 0;
 
 static const u8 ansi_to_vga[8] = { 0, 4, 2, 6, 1, 5, 3, 7 };    // ANSI -> индекс палитры VGA
 
@@ -70,23 +75,41 @@ void vga_clear(u8 attr) {
     hw_cursor_update();
 }
 
-static void scroll_if_needed(void) {
-    if (cursor_row < VGA_ROWS)
-        return;
-    for (int i = 0; i < (VGA_ROWS - 1) * VGA_COLS; i++)
-        shadow[i] = shadow[i + VGA_COLS];
+// сдвинуть строки [top, bot] на n вверх (n > 0) или вниз (n < 0), освободившиеся — пустые
+static void scroll_rows(int top, int bot, int n) {
     u16 cell = ((u16)default_attr << 8) | ' ';
-    for (int i = (VGA_ROWS - 1) * VGA_COLS; i < VGA_ROWS * VGA_COLS; i++)
-        shadow[i] = cell;
+    if (n > 0) {
+        for (int r = top; r <= bot; r++)
+            for (int c = 0; c < VGA_COLS; c++)
+                shadow[r * VGA_COLS + c] = r + n <= bot ? shadow[(r + n) * VGA_COLS + c] : cell;
+    } else if (n < 0) {
+        for (int r = bot; r >= top; r--)
+            for (int c = 0; c < VGA_COLS; c++)
+                shadow[r * VGA_COLS + c] = r + n >= top ? shadow[(r + n) * VGA_COLS + c] : cell;
+    }
     if (!gui_mode)
         redraw_all();
+}
+
+static void scroll_if_needed(void) {
+    if (cursor_row == scroll_bot + 1 && scroll_bot < VGA_ROWS - 1) {
+        scroll_rows(scroll_top, scroll_bot, 1);     // перевод строки внизу области прокрутки
+        cursor_row = (u8)scroll_bot;
+        return;
+    }
+    if (cursor_row < VGA_ROWS)
+        return;
+    scroll_rows(scroll_bot < VGA_ROWS - 1 ? 0 : scroll_top, VGA_ROWS - 1, 1);
     cursor_row = VGA_ROWS - 1;
 }
 
 static u8 effective_attr(u8 attr) {
-    if (!ansi_color)
-        return attr;
-    return (u8)((ansi_to_vga[ansi_fg] | (ansi_bold ? 8 : 0)) | (ansi_to_vga[ansi_bg] << 4));
+    u8 a = attr;
+    if (ansi_color)
+        a = (u8)((ansi_to_vga[ansi_fg] | (ansi_bold ? 8 : 0)) | (ansi_to_vga[ansi_bg] << 4));
+    if (ansi_rev)
+        a = (u8)(((a & 0x0F) << 4) | ((a >> 4) & 0x0F));
+    return a;
 }
 
 static void erase(int from, int to, u8 attr) {         // [from, to) в ячейках
@@ -107,9 +130,19 @@ static void ansi_sgr(void) {
     for (int i = 0; i < ansi_nparams; i++) {
         int p = ansi_params[i];
         if (p == 0) {
-            ansi_color = 0; ansi_fg = 7; ansi_bg = 0; ansi_bold = 0;
+            ansi_color = 0; ansi_fg = 7; ansi_bg = 0; ansi_bold = 0; ansi_rev = 0;
         } else if (p == 1) {
             ansi_color = 1; ansi_bold = 1;
+        } else if (p == 7) {
+            ansi_rev = 1;
+        } else if (p == 27) {
+            ansi_rev = 0;
+        } else if (p == 22) {
+            ansi_bold = 0;
+        } else if (p == 39) {
+            ansi_fg = 7;
+        } else if (p == 49) {
+            ansi_bg = 0;
         } else if (p >= 30 && p <= 37) {
             ansi_color = 1; ansi_fg = (u8)(p - 30);
         } else if (p >= 40 && p <= 47) {
@@ -131,13 +164,66 @@ static void ansi_command(char cmd, u8 attr) {
     case 'C': col += param(0, 1); break;
     case 'D': col -= param(0, 1); break;
     case 'J':
-        if (param(0, 0) == 2)
+        if (param(0, 0) == 2 || param(0, 0) == 3)
             erase(0, VGA_COLS * VGA_ROWS, a);
+        else if (param(0, 0) == 1)                      // от начала экрана до курсора
+            erase(0, row * VGA_COLS + col + 1, a);
         else                                            // от курсора до конца экрана
             erase(row * VGA_COLS + col, VGA_COLS * VGA_ROWS, a);
         break;
     case 'K':
-        erase(row * VGA_COLS + col, (row + 1) * VGA_COLS, a);
+        if (param(0, 0) == 1)
+            erase(row * VGA_COLS, row * VGA_COLS + col + 1, a);
+        else if (param(0, 0) == 2)
+            erase(row * VGA_COLS, (row + 1) * VGA_COLS, a);
+        else
+            erase(row * VGA_COLS + col, (row + 1) * VGA_COLS, a);
+        break;
+    case 'G': case '`':
+        col = param(0, 1) - 1;
+        break;
+    case 'd':
+        row = param(0, 1) - 1;
+        break;
+    case 'E': row += param(0, 1); col = 0; break;
+    case 'F': row -= param(0, 1); col = 0; break;
+    case 'L': case 'M': {                               // вставить / удалить строки
+        int bot = row <= scroll_bot ? scroll_bot : VGA_ROWS - 1;
+        int n = param(0, 1);
+        scroll_rows(row, bot, cmd == 'L' ? -n : n);
+        col = 0;
+        break;
+    }
+    case 'P': case '@': case 'X': {                     // удалить / вставить / стереть символы
+        int n = param(0, 1);
+        int base = row * VGA_COLS;
+        u16 blank = ((u16)a << 8) | ' ';
+        if (cmd == 'X') {
+            erase(base + col, base + (col + n < VGA_COLS ? col + n : VGA_COLS), a);
+        } else if (cmd == 'P') {
+            for (int c = col; c < VGA_COLS; c++)
+                put_cell(base + c, c + n < VGA_COLS ? shadow[base + c + n] : blank);
+        } else {
+            for (int c = VGA_COLS - 1; c >= col; c--)
+                put_cell(base + c, c - n >= col ? shadow[base + c - n] : blank);
+        }
+        break;
+    }
+    case 'r':
+        scroll_top = param(0, 1) - 1;
+        scroll_bot = param(1, VGA_ROWS) - 1;
+        if (scroll_top < 0 || scroll_bot >= VGA_ROWS || scroll_top >= scroll_bot) {
+            scroll_top = 0;
+            scroll_bot = VGA_ROWS - 1;
+        }
+        row = 0;
+        col = 0;
+        break;
+    case 's':
+        saved_row = row; saved_col = col;
+        break;
+    case 'u':
+        row = saved_row; col = saved_col;
         break;
     case 'm':
         ansi_sgr();
@@ -164,6 +250,32 @@ static int ansi_feed(char c, u8 attr) {
         return 1;
     }
     if (ansi_state == ANSI_ESC) {
+        if (c == '7' || c == '8' || c == 'M' || c == 'c' || c == 'D' || c == 'E') {
+            ansi_state = ANSI_NONE;
+            if (c == '7') {
+                saved_row = cursor_row;
+                saved_col = cursor_col < VGA_COLS ? cursor_col : VGA_COLS - 1;
+            } else if (c == '8') {
+                cursor_row = (u8)saved_row;
+                cursor_col = (u8)saved_col;
+            } else if (c == 'M') {                      // вверх; на верху области — прокрутка вниз
+                if (cursor_row == scroll_top)
+                    scroll_rows(scroll_top, scroll_bot, -1);
+                else if (cursor_row > 0)
+                    cursor_row--;
+            } else if (c == 'D' || c == 'E') {          // вниз (E — ещё и в начало строки)
+                if (c == 'E')
+                    cursor_col = 0;
+                cursor_row++;
+                scroll_if_needed();
+            } else {                                    // ESC c: сброс терминала
+                ansi_color = 0; ansi_fg = 7; ansi_bg = 0; ansi_bold = 0; ansi_rev = 0;
+                scroll_top = 0; scroll_bot = VGA_ROWS - 1;
+                erase(0, VGA_COLS * VGA_ROWS, default_attr);
+                cursor_row = 0; cursor_col = 0;
+            }
+            return 1;
+        }
         if (c == '[') {
             ansi_state = ANSI_CSI;
             ansi_nparams = 0;
@@ -199,7 +311,8 @@ static int ansi_feed(char c, u8 attr) {
 void vga_ansi_reset(void) {
     ansi_state = ANSI_NONE;
     ansi_color = 0;
-    ansi_fg = 7; ansi_bg = 0; ansi_bold = 0;
+    ansi_fg = 7; ansi_bg = 0; ansi_bold = 0; ansi_rev = 0;
+    scroll_top = 0; scroll_bot = VGA_ROWS - 1;
     cursor_visible = 1;
     hw_cursor_update();
 }

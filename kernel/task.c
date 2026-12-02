@@ -29,6 +29,7 @@
 #include "tty.h"
 #include "signal.h"
 #include "mmap.h"
+#include "cpu.h"
 
 #define KSTACK_SIZE (16 * 1024)
 
@@ -56,6 +57,10 @@ struct task {
     int  restarting;        // кадр перемотан на int 0x80 (ждущий вызов повторится)
     struct mm mm;           // области mmap
     int  quiet;             // запущен из GUI: о завершении в консоль не сообщать
+    u8*  fx;                // состояние FPU/SSE (fxsave, 512 байт), у задачи 0 — нет
+    u64  fs_base;           // база FS (arch_prctl, TLS программ Linux)
+    int  linux_abi;         // делала вызовы по syscall (программа Linux)
+    int  pgid;              // группа процессов (setpgid; передний план терминала)
 };
 
 static struct task tasks[MAX_TASKS];
@@ -105,9 +110,18 @@ int task_spawn_user(const char* name, u64 cr3, u64 entry, u64 user_rsp,
     u8* kstack = (u8*)kmalloc(KSTACK_SIZE);
     if (!kstack)
         return -1;
+    u8* fx = cpu_fx_alloc();
+    if (!fx) {
+        kfree(kstack);
+        return -1;
+    }
 
     struct task* t = &tasks[slot];
     t->pid = next_pid++;
+    t->fx = fx;
+    t->fs_base = 0;
+    t->linux_abi = 0;
+    t->pgid = t->pid;
     int i = 0;
     for (; name[i] && i < 15; i++)
         t->name[i] = name[i];
@@ -186,6 +200,14 @@ static u64 schedule(struct frame* f) {
             __asm__ volatile("mov %0, %%cr3" :: "r"(n->cr3) : "memory");
         if (n->kstack)
             gdt_set_kernel_stack(((u64)(uptr)n->kstack + KSTACK_SIZE) & ~0xFull);
+        // FPU/SSE и FS: ядро их не трогает, поэтому в CPU — состояние последней
+        // задачи пользователя; задача 0 своего не имеет
+        if (c->fx && c->state != T_FREE)
+            cpu_fx_save(c->fx);
+        if (n->fx) {
+            cpu_fx_restore(n->fx);
+            cpu_set_fs_base(n->fs_base);
+        }
         cur = next;
     }
     return n->rsp;
@@ -333,9 +355,15 @@ long task_fork(struct frame* f) {
     u8* kstack = (u8*)kmalloc(KSTACK_SIZE);
     if (!kstack)
         return -3;
+    u8* fx = cpu_fx_alloc();
+    if (!fx) {
+        kfree(kstack);
+        return -3;
+    }
     u64 cr3 = vmm_fork(p->cr3);
     if (!cr3) {
         kfree(kstack);
+        cpu_fx_free(fx);
         return -3;
     }
     struct task* t = &tasks[slot];
@@ -348,6 +376,8 @@ long task_fork(struct frame* f) {
     t->pid = next_pid++;
     t->parent = p->pid;
     t->cr3 = cr3;
+    t->fx = fx;
+    cpu_fx_save(fx);                    // регистры родителя сейчас в CPU (fs_base и pgid — копии)
     t->kstack = kstack;
     t->ticks = 0;
     t->exit_code = 0;
@@ -363,6 +393,7 @@ long task_fork(struct frame* f) {
     for (int fd = 0; fd < MAX_FD; fd++)
         if (fd_copy(cur, fd, slot, fd) != 0)
             fd_close(slot, fd);         // у родителя закрыт — у ребёнка тоже
+    fd_fork_flags(cur, slot);           // O_CLOEXEC и O_NONBLOCK наследуются
     // кадр ребёнка — копия кадра родителя на своём стеке ядра; fork вернёт ему 0
     u64 top = ((u64)(uptr)kstack + KSTACK_SIZE) & ~0xFull;
     struct frame* cf = (struct frame*)(uptr)(top - sizeof(struct frame));
@@ -377,12 +408,12 @@ long task_fork(struct frame* f) {
     return t->pid;
 }
 
-long task_exec(struct frame* f, const char* path, int argc, char** argv) {
+long task_exec(struct frame* f, const char* path, int argc, char** argv, char** envp) {
     struct task* t = &tasks[cur];
     if (cur == 0)
         return -1;
     struct elf_image im;
-    int rc = elf_load(path, t->cwd, argc, argv, &im);
+    int rc = elf_load(path, t->cwd, argc, argv, envp, &im);
     if (rc < 0)
         return rc;                      // процесс остаётся прежним
     u64 old = t->cr3;
@@ -399,6 +430,12 @@ long task_exec(struct frame* f, const char* path, int argc, char** argv) {
             t->sig.handler[s] = SIG_DFL;
     t->sig.in_handler = 0;
     t->catch_intr = 0;
+    t->linux_abi = 0;                   // новая программа: снова узнаем по первому syscall
+    t->fs_base = 0;
+    cpu_set_fs_base(0);
+    cpu_fx_reset(t->fx);                // чистые FPU/SSE — и сразу в CPU (задача текущая)
+    cpu_fx_restore(t->fx);
+    fd_exec_cloexec(cur);               // O_CLOEXEC: такие дескрипторы закрываются
     u64 cs = f->cs, ss = f->ss;
     u8* z = (u8*)f;
     for (u32 k = 0; k < sizeof(struct frame); k++)
@@ -430,6 +467,10 @@ long task_mmap(u64 len, u32 prot, u32 flags, int fd, u32 off) {
 
 int task_munmap(u64 addr) {
     return mm_unmap(&tasks[cur].mm, tasks[cur].cr3, addr);
+}
+
+int task_munmap_range(u64 addr, u64 len) {
+    return mm_unmap_range(&tasks[cur].mm, tasks[cur].cr3, addr, len);
 }
 
 u64 task_exit(struct frame* f, int code) {
@@ -522,6 +563,8 @@ static void task_release(int i) {
     vmm_destroy(t->cr3);
     kfree(t->kstack);
     t->kstack = 0;
+    cpu_fx_free(t->fx);
+    t->fx = 0;
     t->cr3 = 0;
     t->released = 1;
 }
@@ -620,8 +663,18 @@ static void cont_task(int i) {
     tasks[i].stop_reported = 0;
 }
 
+// действие по умолчанию — как в Linux: CHLD, CONT, URG, WINCH — ничего,
+// STOP, TSTP, TTIN, TTOU — остановить, остальные — завершить
+static int default_ignored(int sig) {
+    return sig == SIGCHLD || sig == SIGCONT || sig == 23 || sig == 28;
+}
+
+static int default_stops(int sig) {
+    return sig == SIGSTOP || sig == SIGTSTP || sig == 21 || sig == 22;
+}
+
 static int default_kills(int sig) {
-    return sig == SIGHUP || sig == SIGINT || sig == SIGPIPE || sig == SIGTERM || sig == SIGKILL;
+    return !default_ignored(sig) && !default_stops(sig);
 }
 
 // отправить сигнал: 0 — доставлен, -1 — нет такого процесса, -2 — pid 0, -3 — плохой номер
@@ -641,15 +694,19 @@ int task_signal(int pid, int sig) {
         cont_task(i);
     if (h == SIG_IGN)
         return 0;
-    if (h == SIG_DFL && sig != SIGCONT && sig != SIGCHLD && i != cur) {
+    if ((t->sig.blocked & (1u << sig)) && sig != SIGKILL && sig != SIGSTOP) {
+        t->sig.pending |= 1u << sig;    // заблокирован (sigprocmask): ждёт
+        return 0;
+    }
+    if (h == SIG_DFL && default_ignored(sig))
+        return 0;
+    if (h == SIG_DFL && i != cur) {
         if (default_kills(sig))
             terminate(i, -sig);
         else
             stop_task(i);               // STOP, TSTP
         return 0;
     }
-    if (h == SIG_DFL && (sig == SIGCONT || sig == SIGCHLD))
-        return 0;
     // обработчик (или действие по умолчанию для текущей задачи — при возврате в ring 3)
     t->sig.pending |= 1u << sig;
     if (t->state == T_WAIT_INPUT || t->state == T_SLEEPING)
@@ -671,11 +728,90 @@ int* task_restarting(void) {
 u64 task_signal_default(struct frame* f, int sig) {
     if (default_kills(sig))
         return task_exit(f, -sig);
-    if (sig == SIGSTOP || sig == SIGTSTP) {
+    if (default_stops(sig)) {
         stop_task(cur);
         return schedule(f);
     }
     return (u64)(uptr)f;
+}
+
+// --- для программ Linux (linux.c) ---
+
+int task_is_linux(void) {
+    return tasks[cur].linux_abi;
+}
+
+void task_mark_linux(void) {
+    tasks[cur].linux_abi = 1;
+}
+
+int task_pid_is_linux(int pid) {
+    int i = task_slot_of_pid(pid);
+    return i >= 0 && tasks[i].linux_abi;
+}
+
+void task_set_fs_base(u64 base) {
+    tasks[cur].fs_base = base;
+    cpu_set_fs_base(base);
+}
+
+u64 task_fs_base(void) {
+    return tasks[cur].fs_base;
+}
+
+int task_pgid_of(int pid) {
+    if (pid == 0)
+        return tasks[cur].pgid;
+    int i = task_slot_of_pid(pid);
+    return i >= 0 && tasks[i].state != T_ZOMBIE ? tasks[i].pgid : -1;
+}
+
+int task_setpgid(int pid, int pgid) {
+    int i = pid ? task_slot_of_pid(pid) : cur;
+    if (i <= 0 || tasks[i].state == T_ZOMBIE)
+        return -1;
+    if (i != cur && tasks[i].parent != tasks[cur].pid)
+        return -1;                      // только себе и своим детям
+    tasks[i].pgid = pgid ? pgid : tasks[i].pid;
+    return 0;
+}
+
+// pid — потомок anc (сам anc тоже)
+int task_is_descendant(int pid, int anc) {
+    for (int depth = 0; pid > 0 && depth < MAX_TASKS; depth++) {
+        if (pid == anc)
+            return 1;
+        int i = task_slot_of_pid(pid);
+        if (i < 0)
+            return 0;
+        pid = tasks[i].parent;
+    }
+    return 0;
+}
+
+// живые процессы: pid'ы в out (до max), -> сколько
+int task_list_pids(int* out, int max) {
+    int n = 0;
+    for (int i = 1; i < MAX_TASKS && n < max; i++)
+        if (tasks[i].state != T_FREE && tasks[i].state != T_ZOMBIE)
+            out[n++] = tasks[i].pid;
+    return n;
+}
+
+int task_parent_pid(void) {
+    return tasks[cur].parent;
+}
+
+u64 task_brk_base(void) {
+    return tasks[cur].brk_base;
+}
+
+// brk Linux: установить конец кучи (можно и уменьшить); -> новый конец
+u64 task_set_brk(u64 want) {
+    struct task* t = &tasks[cur];
+    if (want >= t->brk_base && want <= t->brk_base + HEAP_LIMIT && want < FONT_VADDR)
+        t->brk = want;
+    return t->brk;
 }
 
 void task_ps(void) {
@@ -775,4 +911,41 @@ int task_info(int i, struct task_info* o) {
     for (int k = 0; k < 16; k++)
         o->name[k] = t->name[k];
     return 0;
+}
+
+// wait4 Linux: pid > 0 — этот ребёнок, -1 — любой, 0 — из своей группы, < -1 — из
+// группы -pid. -> pid (статус в *status в формате Linux), 0 — подходящие есть, но
+// ещё живы, -10 — подходящих детей нет (ECHILD)
+int task_wait_linux(int pid, int options, int* status) {
+    int me = tasks[cur].pid, mypg = tasks[cur].pgid, found = 0;
+    for (int i = 1; i < MAX_TASKS; i++) {
+        struct task* t = &tasks[i];
+        if (t->state == T_FREE || t->parent != me)
+            continue;
+        if (!(pid == -1 || (pid > 0 && t->pid == pid) || (pid == 0 && t->pgid == mypg) ||
+              (pid < -1 && t->pgid == -pid)))
+            continue;
+        found = 1;
+        if (t->state != T_ZOMBIE) {
+            if ((options & 2) && t->stopped && !t->stop_reported) {     // WUNTRACED
+                t->stop_reported = 1;
+                *status = 0x7F | (SIGTSTP << 8);
+                return t->pid;
+            }
+            continue;
+        }
+        if (!t->released && t->exit_code != -1)
+            klog("proc: pid %d %s exited, code %d", t->pid, t->name, t->exit_code);
+        task_release(i);
+        int code = t->exit_code, child = t->pid;
+        if (code >= 0)
+            *status = (code & 0xFF) << 8;                   // нормальный выход
+        else if (code > -32)
+            *status = code == -1 ? 11 : -code;              // убит сигналом (-1 — сбой: SIGSEGV)
+        else
+            *status = (code & 0xFF) << 8;
+        t->state = T_FREE;
+        return child;
+    }
+    return found ? 0 : -10;
 }
